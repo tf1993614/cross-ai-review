@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, BinaryIO, Mapping
 import uuid
 
 VALID_BACKENDS: tuple[str, ...] = ("codex", "claude", "agy")
@@ -130,70 +130,21 @@ def _stderr_log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Private File Helpers & Legacy Lock Placeholders (retired in #5/#6)
+# Legacy SessionLock Placeholder (retired in #6) & Shared Lock Constants
 # ---------------------------------------------------------------------------
 
-def _write_private_text(path: Path, content: str) -> None:
-    """Write UTF-8 text with 0o600 permissions, tightening existing files."""
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        _write_all_fd(fd, content.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _open_private_stream(path: Path, *, append: bool = False):
-    """Open a file with 0o600 permissions and tighten existing mode via fchmod."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
-    fd = os.open(str(path), flags, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        return os.fdopen(fd, "a" if append else "wb", encoding="utf-8" if append else None)
-    except Exception:
-        os.close(fd)
-        raise
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    """Write JSON to a temp file (0o600), fsync, and os.replace atomically."""
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    _write_private_text(tmp_path, encoded)
-    os.replace(tmp_path, path)
-    os.chmod(path, 0o600)
-
-
-class CacheLock:
-    """Exclusive flock on <cache_dir>/.lock for metadata/index/latest/prune serialization."""
-
-    def __init__(self, cache_dir: Path) -> None:
-        self.lock_path = cache_dir / ".lock"
-        self._fd: int | None = None
-
-    def __enter__(self) -> "CacheLock":
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        self._fd = fd
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._fd is not None:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self._fd)
-                self._fd = None
+_MAX_RUN_ID_ALLOC_ATTEMPTS = 64
+_COLLISION_LOCK_MARKER = b"collision\n"
+_ARCHIVE_MARKER_NAMES: frozenset[str] = frozenset(
+    {"runs", "locks", ".lock", "index.jsonl", "latest", "verified_backends.json"}
+)
 
 
 class SessionLock:
     """Non-blocking per-(reviewer, session_id) flock preventing concurrent resume on one session."""
 
     def __init__(self, locks_dir: Path, reviewer: str, session_id: str) -> None:
-        digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-        self.lock_path = locks_dir / f"{reviewer}-{digest}.lock"
+        self.lock_path = locks_dir / _session_lock_filename(reviewer, session_id)
         self._fd: int | None = None
 
     def __enter__(self) -> "SessionLock":
@@ -214,22 +165,6 @@ class SessionLock:
             finally:
                 os.close(self._fd)
                 self._fd = None
-
-
-def try_lock_session_nonblocking(locks_dir: Path, reviewer: str, session_id: str) -> int | None:
-    """Try acquiring session lock non-blockingly; returns fd if free, None if currently held."""
-    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
-    lock_path = locks_dir / f"{reviewer}-{digest}.lock"
-    if not lock_path.exists():
-        return -1  # sentinel meaning no lock file yet
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    os.fchmod(fd, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd
-    except BlockingIOError:
-        os.close(fd)
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1101,14 +1036,6 @@ def _signal_handler(signum: int, frame: Any) -> None:
         _terminate_pgid(pgid, grace_sec=2.0)
 
 
-@dataclass(frozen=True)
-class _ReviewerExecutionOutput:
-    """Internal result pairing one Reviewer metadata record with its optional response body."""
-
-    record: dict[str, Any]
-    response_text: str | None = None
-
-
 def run_single_reviewer(
     *,
     reviewer: str,
@@ -1116,8 +1043,7 @@ def run_single_reviewer(
     bin_path: Path,
     child_env: dict[str, str],
     resolved_cwd: Path,
-    run_dir: Path,
-    payload_path: Path,
+    active_run: "ActiveRun",
     assembled_prompt: str,
     model: str | None,
     effort: str | None,
@@ -1129,41 +1055,41 @@ def run_single_reviewer(
     is_resume: bool,
     cli_version: str,
     smoke_attested: bool,
-) -> _ReviewerExecutionOutput:
+) -> dict[str, Any]:
     """Execute one backend CLI safely with independent stdin/stdout/stderr files and pgid cleanup."""
     raw_ext = "jsonl" if reviewer == "codex" else "json"
-    raw_path = run_dir / f"raw-{reviewer}.{raw_ext}"
-    stderr_path = run_dir / f"stderr-{reviewer}.log"
-    out_msg_path = run_dir / f"last-{reviewer}.md"
-    response_path = run_dir / f"response-{reviewer}.md"
+    raw_name = f"raw-{reviewer}.{raw_ext}"
+    stderr_name = f"stderr-{reviewer}.log"
+    out_msg_name = f"last-{reviewer}.md"
+    response_name = f"response-{reviewer}.md"
+    raw_path = active_run.artifact_path(raw_name)
+    stderr_path = active_run.artifact_path(stderr_name)
+    out_msg_path = active_run.artifact_path(out_msg_name)
 
-    def _failure_outcome(err_msg: str, exit_code: int, *, duration_sec: float) -> _ReviewerExecutionOutput:
-        return _ReviewerExecutionOutput(
-            record={
-                "name": reviewer,
-                "status": "error",
-                "execution_ok": False,
-                "review_valid": "invalid",
-                "repo_verification": "unverified",
-                "resumable": False,
-                "validity_warnings": [err_msg],
-                "requested_model": model,
-                "actual_model": None,
-                "profile": profile,
-                "effort": effort,
-                "isolated": isolated if reviewer == "claude" else None,
-                "cli_version": cli_version,
-                "smoke_attested": smoke_attested,
-                "session_id": None,
-                "duration_sec": duration_sec,
-                "exit_code": exit_code,
-                "response_file": None,
-                "raw_file": raw_path.name,
-                "stderr_file": stderr_path.name,
-                "error": err_msg,
-            },
-            response_text=None,
-        )
+    def _failure_outcome(err_msg: str, exit_code: int, *, duration_sec: float) -> dict[str, Any]:
+        return {
+            "name": reviewer,
+            "status": "error",
+            "execution_ok": False,
+            "review_valid": "invalid",
+            "repo_verification": "unverified",
+            "resumable": False,
+            "validity_warnings": [err_msg],
+            "requested_model": model,
+            "actual_model": None,
+            "profile": profile,
+            "effort": effort,
+            "isolated": isolated if reviewer == "claude" else None,
+            "cli_version": cli_version,
+            "smoke_attested": smoke_attested,
+            "session_id": None,
+            "duration_sec": duration_sec,
+            "exit_code": exit_code,
+            "response_file": None,
+            "raw_file": raw_name,
+            "stderr_file": stderr_name,
+            "error": err_msg,
+        }
 
     cmd = adapter.build_command(
         bin_path=bin_path,
@@ -1189,10 +1115,10 @@ def run_single_reviewer(
     pgid: int | None = None
 
     try:
-        raw_fh = _open_private_stream(raw_path)
-        err_fh = _open_private_stream(stderr_path)
+        raw_fh = active_run.open_binary_writer(raw_name)
+        err_fh = active_run.open_binary_writer(stderr_name)
         if adapter.uses_stdin_file:
-            stdin_fh = open(payload_path, "rb")
+            stdin_fh = active_run.open_binary_reader("payload.md")
             stdin_arg: Any = stdin_fh
         else:
             stdin_arg = subprocess.DEVNULL
@@ -1271,38 +1197,33 @@ def run_single_reviewer(
     verdict = evaluate_review_result(parsed, is_resume=is_resume, mode=mode)
 
     saved_resp_name: str | None = None
-    materialized_response: str | None = None
     if parsed.text.strip():
-        materialized_response = parsed.text.strip() + "\n"
-        _write_private_text(response_path, materialized_response)
-        saved_resp_name = response_path.name
+        active_run.write_text(response_name, parsed.text.strip() + "\n")
+        saved_resp_name = response_name
 
-    return _ReviewerExecutionOutput(
-        record={
-            "name": reviewer,
-            "status": verdict["status"],
-            "execution_ok": verdict["execution_ok"],
-            "review_valid": verdict["review_valid"],
-            "repo_verification": verdict["repo_verification"],
-            "resumable": verdict["resumable"],
-            "validity_warnings": verdict["validity_warnings"],
-            "requested_model": model,
-            "actual_model": parsed.actual_model,
-            "profile": profile,
-            "effort": effort,
-            "isolated": isolated if reviewer == "claude" else None,
-            "cli_version": cli_version,
-            "smoke_attested": smoke_attested,
-            "session_id": parsed.session_id,
-            "duration_sec": duration,
-            "exit_code": rc,
-            "response_file": saved_resp_name,
-            "raw_file": raw_path.name,
-            "stderr_file": stderr_path.name,
-            "error": parsed.error_detail if verdict["status"] == "error" else None,
-        },
-        response_text=materialized_response,
-    )
+    return {
+        "name": reviewer,
+        "status": verdict["status"],
+        "execution_ok": verdict["execution_ok"],
+        "review_valid": verdict["review_valid"],
+        "repo_verification": verdict["repo_verification"],
+        "resumable": verdict["resumable"],
+        "validity_warnings": verdict["validity_warnings"],
+        "requested_model": model,
+        "actual_model": parsed.actual_model,
+        "profile": profile,
+        "effort": effort,
+        "isolated": isolated if reviewer == "claude" else None,
+        "cli_version": cli_version,
+        "smoke_attested": smoke_attested,
+        "session_id": parsed.session_id,
+        "duration_sec": duration,
+        "exit_code": rc,
+        "response_file": saved_resp_name,
+        "raw_file": raw_name,
+        "stderr_file": stderr_name,
+        "error": parsed.error_detail if verdict["status"] == "error" else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1665,6 +1586,60 @@ def _write_all_fd(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _session_lock_filename(reviewer: str, session_id: str) -> str:
+    """Build ADR-0002 persistent per-(reviewer, session_id) lock filename."""
+    _validate_plain_basename(reviewer, field_name="reviewer name")
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+    return f"{reviewer}-{digest}.lock"
+
+
+def _release_lock_fds(fds: list[int]) -> None:
+    """Unlock and close every file descriptor in reverse acquisition order without unlinking."""
+    for fd in reversed(fds):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    fds.clear()
+
+
+def _open_regular_writable_nofollow(dir_fd: int, name: str, *, description: str) -> int:
+    """Create/open a 0o600 regular file for writing under dir_fd without following symlinks."""
+    _validate_plain_basename(name, field_name=description)
+    try:
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise ReviewError(f"Expected regular file at {description}: {name}") from exc
+        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReviewError(f"Expected regular file at {description}: {name}")
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+    except ReviewError:
+        os.close(fd)
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise ReviewError(f"Failed to prepare {description} {name!r}: {exc}") from exc
+    return fd
+
+
 def _ensure_private_root_fd(root: Path) -> int:
     """Create/open archive root at 0o700 without modifying existing ancestor permissions."""
     parent = root.parent
@@ -1797,14 +1772,14 @@ def _read_attestations_unlocked(root_fd: int) -> dict[str, Any]:
     return data
 
 
-def _atomic_write_json_nofollow(
+def _atomic_write_bytes_nofollow(
     dir_fd: int,
     name: str,
-    payload: Any,
+    data: bytes,
     *,
     description: str,
 ) -> None:
-    """Atomically write 0o600 JSON using dir_fd without following symlinks or non-regular files."""
+    """Atomically write 0o600 bytes using dir_fd without following symlinks or non-regular files."""
     _validate_plain_basename(name, field_name=description)
     try:
         st = os.lstat(name, dir_fd=dir_fd)
@@ -1818,7 +1793,6 @@ def _atomic_write_json_nofollow(
         if not stat.S_ISREG(st.st_mode):
             raise ReviewError(f"Expected regular file at {description}: {name}")
 
-    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     tmp_name = f".{name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
     tmp_fd: int | None = None
     replaced = False
@@ -1830,7 +1804,7 @@ def _atomic_write_json_nofollow(
             dir_fd=dir_fd,
         )
         os.fchmod(tmp_fd, 0o600)
-        _write_all_fd(tmp_fd, encoded)
+        _write_all_fd(tmp_fd, data)
         os.fsync(tmp_fd)
         os.close(tmp_fd)
         tmp_fd = None
@@ -1853,6 +1827,276 @@ def _atomic_write_json_nofollow(
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except OSError:
                 pass
+
+
+def _atomic_write_json_nofollow(
+    dir_fd: int,
+    name: str,
+    payload: Any,
+    *,
+    description: str,
+) -> None:
+    """Atomically write 0o600 JSON using dir_fd without following symlinks or non-regular files."""
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes_nofollow(dir_fd, name, encoded, description=description)
+
+
+def _validate_run_meta_structure(
+    meta: Any,
+    *,
+    expected_run_id: str,
+    require_reviewers_key: bool = False,
+    validate_session_ids: bool = False,
+    validate_response_files: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate authoritative run meta.json schema and return typed reviewer entries."""
+    if not isinstance(meta, dict):
+        raise ReviewError(f"Corrupted meta.json in {expected_run_id}")
+    if meta.get("run_id") != expected_run_id:
+        raise ReviewError(f"Inconsistent run_id in meta.json for {expected_run_id}")
+    if require_reviewers_key and "reviewers" not in meta:
+        raise ReviewError(f"Corrupted reviewers in meta.json for {expected_run_id}")
+    reviewers_raw = meta.get("reviewers", [])
+    if not isinstance(reviewers_raw, list) or not all(isinstance(r, dict) for r in reviewers_raw):
+        raise ReviewError(f"Corrupted reviewers in meta.json for {expected_run_id}")
+
+    for rev in reviewers_raw:
+        rev_name = rev.get("name")
+        if not isinstance(rev_name, str) or not rev_name.strip():
+            raise ReviewError(f"Corrupted reviewer name in meta.json for {expected_run_id}")
+        if validate_session_ids:
+            _validate_plain_basename(rev_name, field_name="reviewer name")
+            sid = rev.get("session_id")
+            if sid is not None and (not isinstance(sid, str) or "\x00" in sid):
+                raise ReviewError(f"Corrupted session_id in meta.json for {expected_run_id}")
+        if validate_response_files:
+            resp_file = rev.get("response_file")
+            if resp_file is not None:
+                _validate_plain_basename(resp_file, field_name="response_file")
+    return reviewers_raw
+
+
+def _materialize_responses(
+    run_fd: int,
+    run_id: str,
+    reviewers: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Read and materialize plain-basename response files from an open run directory fd."""
+    responses: dict[str, str] = {}
+    for rev in reviewers:
+        rev_name = str(rev["name"])
+        resp_file = rev.get("response_file")
+        if resp_file is None:
+            continue
+        resp_name = _validate_plain_basename(resp_file, field_name="response_file")
+        resp_text = _read_text_nofollow(
+            run_fd,
+            resp_name,
+            description=f"response_file {resp_name!r} in {run_id}",
+            allow_missing=True,
+        )
+        if resp_text is not None:
+            responses[rev_name] = resp_text
+    return responses
+
+
+def _build_index_summary(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """Build compact derived index.jsonl summary from authoritative run metadata."""
+    reviewers_raw = meta.get("reviewers")
+    reviewers_list = reviewers_raw if isinstance(reviewers_raw, list) else []
+    return {
+        "run_id": meta.get("run_id"),
+        "created_at": meta.get("created_at"),
+        "cwd": meta.get("cwd"),
+        "host": meta.get("host"),
+        "mode": meta.get("mode"),
+        "parent_run_id": meta.get("parent_run_id"),
+        "reviewers": [
+            {
+                "name": r.get("name"),
+                "status": r.get("status"),
+                "resumable": r.get("resumable"),
+                "session_id": r.get("session_id"),
+            }
+            for r in reviewers_list
+            if isinstance(r, dict)
+        ],
+    }
+
+
+def _append_index_entry_nofollow(root_fd: int, summary: Mapping[str, Any]) -> None:
+    """Append one JSONL entry to index.jsonl under an already-held exclusive archive .lock."""
+    try:
+        fd = os.open(
+            "index.jsonl",
+            os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o600,
+            dir_fd=root_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ReviewError("Refusing unexpected symlink at archive index.jsonl: index.jsonl") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise ReviewError("Expected regular file at archive index.jsonl: index.jsonl") from exc
+        raise ReviewError(f"Failed to open archive index.jsonl: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReviewError("Expected regular file at archive index.jsonl: index.jsonl")
+        os.fchmod(fd, 0o600)
+        prefix = b""
+        if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
+            prefix = b"\n"
+        line = prefix + (json.dumps(summary, ensure_ascii=False) + "\n").encode("utf-8")
+        _write_all_fd(fd, line)
+        os.fsync(fd)
+    except OSError as exc:
+        raise ReviewError(f"Failed to append archive index.jsonl: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _update_latest_symlink_nofollow(root_fd: int, run_id: str) -> None:
+    """Atomically swap archive `latest` symlink under an already-held exclusive archive .lock."""
+    try:
+        st = os.lstat("latest", dir_fd=root_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ReviewError(f"Failed to inspect archive 'latest' pointer: {exc}") from exc
+    else:
+        if not stat.S_ISLNK(st.st_mode):
+            raise ReviewError("Refusing non-symlink archive 'latest' pointer.")
+
+    tmp_link = f".latest.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    replaced = False
+    try:
+        os.symlink(os.path.join("runs", run_id), tmp_link, dir_fd=root_fd)
+        os.replace(tmp_link, "latest", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        replaced = True
+        try:
+            os.fsync(root_fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        raise ReviewError(f"Failed to update archive 'latest' symlink: {exc}") from exc
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_link, dir_fd=root_fd)
+            except OSError:
+                pass
+
+
+def _try_lock_file_nonblocking(
+    locks_fd: int,
+    lock_name: str,
+    *,
+    create: bool,
+    description: str,
+) -> tuple[str, int | None]:
+    """Try non-blocking LOCK_EX on locks/<lock_name> without following symlinks or FIFOs."""
+    _validate_plain_basename(lock_name, field_name=description)
+    flags = (
+        (os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        if create
+        else (os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    )
+    try:
+        fd = os.open(lock_name, flags, 0o600, dir_fd=locks_fd)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ReviewError(f"Refusing unexpected symlink at {description}: {lock_name}") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise ReviewError(f"Expected regular file at {description}: {lock_name}") from exc
+        raise ReviewError(f"Failed to open {description} {lock_name!r}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReviewError(f"Expected regular file at {description}: {lock_name}")
+        if create:
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return "locked", None
+        return "acquired", fd
+    except ReviewError:
+        os.close(fd)
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise ReviewError(f"Failed to lock {description} {lock_name!r}: {exc}") from exc
+
+
+def _empty_dir_fd(dir_fd: int) -> None:
+    """Recursively remove entries inside an already-open dir_fd without following symlinks."""
+    for child in os.listdir(dir_fd):
+        st = os.lstat(child, dir_fd=dir_fd)
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(
+                child,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=dir_fd,
+            )
+            try:
+                _empty_dir_fd(sub_fd)
+            finally:
+                os.close(sub_fd)
+            os.rmdir(child, dir_fd=dir_fd)
+        else:
+            os.unlink(child, dir_fd=dir_fd)
+
+
+def _list_surviving_index_summaries(runs_fd: int) -> list[dict[str, Any]]:
+    """Scan authoritative meta.json files across surviving runs/<run_id> directories."""
+    summaries: list[dict[str, Any]] = []
+    for entry_name in sorted(os.listdir(runs_fd)):
+        if not RUN_ID_RE.fullmatch(entry_name):
+            continue
+        try:
+            st = os.lstat(entry_name, dir_fd=runs_fd)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            continue
+        try:
+            run_fd = _open_dir_nofollow(
+                runs_fd,
+                entry_name,
+                description=f"run directory {entry_name}",
+                allow_missing=True,
+            )
+        except ReviewError:
+            continue
+        if run_fd is None:
+            continue
+        try:
+            raw_meta = _read_text_nofollow(
+                run_fd,
+                "meta.json",
+                description=f"meta.json in {entry_name}",
+                allow_missing=True,
+            )
+            if raw_meta is None:
+                continue
+            meta = json.loads(raw_meta)
+            _validate_run_meta_structure(
+                meta,
+                expected_run_id=entry_name,
+                require_reviewers_key=True,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReviewError):
+            continue
+        finally:
+            os.close(run_fd)
+        summaries.append(_build_index_summary(meta))
+    return summaries
 
 
 def _parse_index_jsonl(raw: str) -> list[dict[str, Any]]:
@@ -1940,10 +2184,12 @@ class ReadOnlyArchive:
         finally:
             os.close(lock_fd)
 
-    def _resolve_latest_run_id(self, root_fd: int) -> str:
+    def _resolve_latest_target_run_id(self, root_fd: int, *, allow_missing: bool = False) -> str | None:
         try:
             st = os.lstat("latest", dir_fd=root_fd)
         except FileNotFoundError as exc:
+            if allow_missing:
+                return None
             raise ReviewError("No archived 'latest' review run found.") from exc
         except OSError as exc:
             raise ReviewError(f"Failed to inspect archive 'latest' pointer: {exc}") from exc
@@ -2016,7 +2262,12 @@ class ReadOnlyArchive:
             raise ReviewError(msg)
         try:
             with self._shared_archive_lock(root_fd):
-                run_id = self._resolve_latest_run_id(root_fd) if ref == "latest" else ref
+                if ref == "latest":
+                    resolved_id = self._resolve_latest_target_run_id(root_fd, allow_missing=False)
+                    assert resolved_id is not None
+                    run_id = resolved_id
+                else:
+                    run_id = ref
 
                 runs_fd = _open_dir_nofollow(
                     root_fd,
@@ -2049,31 +2300,8 @@ class ReadOnlyArchive:
                             meta = json.loads(raw_meta)
                         except json.JSONDecodeError as exc:
                             raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
-                        if not isinstance(meta, dict):
-                            raise ReviewError(f"Corrupted meta.json in {run_id}")
-                        if meta.get("run_id") != run_id:
-                            raise ReviewError(f"Inconsistent run_id in meta.json for {run_id}")
-                        reviewers_raw = meta.get("reviewers", [])
-                        if not isinstance(reviewers_raw, list) or not all(isinstance(r, dict) for r in reviewers_raw):
-                            raise ReviewError(f"Corrupted reviewers in meta.json for {run_id}")
-
-                        responses: dict[str, str] = {}
-                        for rev in reviewers_raw:
-                            rev_name = rev.get("name")
-                            if not isinstance(rev_name, str) or not rev_name.strip():
-                                raise ReviewError(f"Corrupted reviewer name in meta.json for {run_id}")
-                            resp_file = rev.get("response_file")
-                            if resp_file is None:
-                                continue
-                            resp_name = _validate_plain_basename(resp_file, field_name="response_file")
-                            resp_text = _read_text_nofollow(
-                                run_fd,
-                                resp_name,
-                                description=f"response_file {resp_name!r} in {run_id}",
-                                allow_missing=True,
-                            )
-                            if resp_text is not None:
-                                responses[rev_name] = resp_text
+                        reviewers_raw = _validate_run_meta_structure(meta, expected_run_id=run_id)
+                        responses = _materialize_responses(run_fd, run_id, reviewers_raw)
 
                         return ArchivedRun(
                             run_id=run_id,
@@ -2087,6 +2315,214 @@ class ReadOnlyArchive:
                     os.close(runs_fd)
         finally:
             os.close(root_fd)
+
+
+class ActiveRun:
+    """Single-level RAII handle holding run-<run_id>.lock through commit and materialization."""
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        archive_root: Path,
+        root_fd: int,
+        run_fd: int,
+        run_lock_fd: int,
+        extra_lock_fds: list[int] | None = None,
+    ) -> None:
+        self._run_id = run_id
+        self._archive_root = archive_root
+        self._root_fd: int | None = root_fd
+        self._run_fd: int | None = run_fd
+        self._lock_fds: list[int] = [*(extra_lock_fds or []), run_lock_fd]
+        self._state_lock = threading.Lock()
+        self._closed = False
+        self._committed = False
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def run_dir(self) -> Path:
+        return self._archive_root / "runs" / self._run_id
+
+    def _require_open_locked(self, *, for_write: bool = False) -> tuple[int, int]:
+        if self._closed or self._root_fd is None or self._run_fd is None:
+            raise ReviewError(f"ActiveRun {self._run_id} is already closed.")
+        if for_write and self._committed:
+            raise ReviewError(f"ActiveRun {self._run_id} has already been committed.")
+        return self._root_fd, self._run_fd
+
+    def __enter__(self) -> "ActiveRun":
+        with self._state_lock:
+            self._require_open_locked(for_write=False)
+            return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            run_fd = self._run_fd
+            root_fd = self._root_fd
+            lock_fds = self._lock_fds
+            self._run_fd = None
+            self._root_fd = None
+            self._lock_fds = []
+
+        for fd in (run_fd, root_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        _release_lock_fds(lock_fds)
+
+    def artifact_path(self, name: str) -> Path:
+        """Validate a plain artifact basename and return its path under this run directory."""
+        _validate_plain_basename(name, field_name="artifact name")
+        return self.run_dir / name
+
+    def write_bytes(self, name: str, data: bytes) -> Path:
+        """Write a 0o600 artifact inside the active run directory via dir_fd + O_NOFOLLOW."""
+        if name == "meta.json":
+            raise ReviewError("meta.json must be written via ActiveRun.commit().")
+        with self._state_lock:
+            _, run_fd = self._require_open_locked(for_write=True)
+            fd = _open_regular_writable_nofollow(
+                run_fd,
+                name,
+                description=f"artifact {name!r} in {self._run_id}",
+            )
+        try:
+            _write_all_fd(fd, data)
+            os.fsync(fd)
+        except OSError as exc:
+            raise ReviewError(f"Failed to write artifact {name!r} in {self._run_id}: {exc}") from exc
+        finally:
+            os.close(fd)
+        return self.run_dir / name
+
+    def write_text(self, name: str, content: str) -> Path:
+        """Write UTF-8 text as a 0o600 artifact inside the active run directory."""
+        return self.write_bytes(name, content.encode("utf-8"))
+
+    def open_binary_writer(self, name: str) -> BinaryIO:
+        """Open a 0o600 binary stream inside the active run directory without following symlinks."""
+        if name == "meta.json":
+            raise ReviewError("meta.json must be written via ActiveRun.commit().")
+        with self._state_lock:
+            _, run_fd = self._require_open_locked(for_write=True)
+            fd = _open_regular_writable_nofollow(
+                run_fd,
+                name,
+                description=f"artifact {name!r} in {self._run_id}",
+            )
+        try:
+            return os.fdopen(fd, "wb")
+        except Exception:
+            os.close(fd)
+            raise
+
+    def open_binary_reader(self, name: str) -> BinaryIO:
+        """Open a regular artifact for reading inside the active run directory."""
+        with self._state_lock:
+            _, run_fd = self._require_open_locked(for_write=False)
+            fd = _open_regular_readonly_nofollow(
+                run_fd,
+                name,
+                description=f"artifact {name!r} in {self._run_id}",
+                allow_missing=False,
+            )
+        assert fd is not None
+        try:
+            return os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+
+    def read_text(
+        self,
+        name: str,
+        *,
+        allow_missing: bool = False,
+        errors: str = "strict",
+    ) -> str | None:
+        """Read UTF-8 text from an artifact in the active run directory without following symlinks."""
+        with self._state_lock:
+            _, run_fd = self._require_open_locked(for_write=False)
+            fd = _open_regular_readonly_nofollow(
+                run_fd,
+                name,
+                description=f"artifact {name!r} in {self._run_id}",
+                allow_missing=allow_missing,
+            )
+        if fd is None:
+            return None
+        try:
+            return _read_fd_text(fd, errors=errors)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ReviewError(f"Failed to read artifact {name!r} in {self._run_id}: {exc}") from exc
+
+    def commit(self, meta: Mapping[str, Any], *, update_latest: bool) -> ArchivedRun:
+        """Atomically persist meta.json, update derived index/latest under .lock, and materialize responses."""
+        with self._state_lock:
+            root_fd, run_fd = self._require_open_locked(for_write=True)
+            try:
+                meta_copy = json.loads(json.dumps(dict(meta), ensure_ascii=False))
+            except (TypeError, ValueError) as exc:
+                raise ReviewError(f"Review metadata is not JSON-serializable: {exc}") from exc
+
+            reviewers = _validate_run_meta_structure(
+                meta_copy,
+                expected_run_id=self._run_id,
+                require_reviewers_key=True,
+                validate_session_ids=True,
+                validate_response_files=True,
+            )
+            for rev in reviewers:
+                resp_file = rev.get("response_file")
+                if resp_file is None:
+                    continue
+                try:
+                    st = os.lstat(resp_file, dir_fd=run_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ReviewError(
+                        f"Failed to inspect response_file {resp_file!r} in {self._run_id}: {exc}"
+                    ) from exc
+                if stat.S_ISLNK(st.st_mode):
+                    raise ReviewError(
+                        f"Refusing unexpected symlink at response_file {resp_file!r} in {self._run_id}: {resp_file}"
+                    )
+                if not stat.S_ISREG(st.st_mode):
+                    raise ReviewError(
+                        f"Expected regular file at response_file {resp_file!r} in {self._run_id}: {resp_file}"
+                    )
+
+            _atomic_write_json_nofollow(
+                run_fd,
+                "meta.json",
+                meta_copy,
+                description=f"meta.json in {self._run_id}",
+            )
+            self._committed = True
+
+            summary = _build_index_summary(meta_copy)
+            with _exclusive_archive_lock(root_fd):
+                _append_index_entry_nofollow(root_fd, summary)
+                if update_latest:
+                    _update_latest_symlink_nofollow(root_fd, self._run_id)
+
+            responses = _materialize_responses(run_fd, self._run_id, reviewers)
+            return ArchivedRun(
+                run_id=self._run_id,
+                archive_dir=self.run_dir,
+                meta=meta_copy,
+                responses=responses,
+            )
 
 
 class ReviewArchive(ReadOnlyArchive):
@@ -2162,10 +2598,12 @@ class ReviewArchive(ReadOnlyArchive):
         os.close(root_fd)
         return self._root / "runs", self._root / "locks"
 
-    def _create_run_dir(self, run_id: str) -> Path:
-        """Create/tighten runs/<run_id> at 0o700 using dir_fd and O_NOFOLLOW."""
-        _validate_run_id(run_id)
+    def open_new_run(self) -> ActiveRun:
+        """Allocate a collision-safe run_id, hold run-<run_id>.lock, and return ActiveRun."""
         root_fd = _ensure_writable_layout_fd(self._root)
+        runs_fd: int | None = None
+        locks_fd: int | None = None
+        handed_off = False
         try:
             runs_fd = _open_dir_nofollow(
                 root_fd,
@@ -2173,23 +2611,442 @@ class ReviewArchive(ReadOnlyArchive):
                 description="archive runs directory",
                 allow_missing=False,
             )
-            assert runs_fd is not None
-            try:
-                run_fd = _ensure_private_subdir_fd(
-                    runs_fd,
-                    run_id,
-                    description=f"run directory {run_id}",
+            locks_fd = _open_dir_nofollow(
+                root_fd,
+                "locks",
+                description="archive locks directory",
+                allow_missing=False,
+            )
+            assert runs_fd is not None and locks_fd is not None
+
+            for _ in range(_MAX_RUN_ID_ALLOC_ATTEMPTS):
+                candidate_id = _validate_run_id(_new_run_id())
+                try:
+                    os.lstat(candidate_id, dir_fd=runs_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise ReviewError(f"Failed to inspect run slot {candidate_id}: {exc}") from exc
+                else:
+                    # Never create locks/run-<id>.lock for a pre-existing directory.
+                    continue
+
+                lock_name = f"run-{candidate_id}.lock"
+                try:
+                    cand_lock_fd = os.open(
+                        lock_name,
+                        os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        0o600,
+                        dir_fd=locks_fd,
+                    )
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    raise ReviewError(f"Failed to create run lock {lock_name}: {exc}") from exc
+
+                try:
+                    os.fchmod(cand_lock_fd, 0o600)
+                    fcntl.flock(cand_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(cand_lock_fd)
+                    continue
+                except OSError as exc:
+                    os.close(cand_lock_fd)
+                    raise ReviewError(f"Failed to lock {lock_name}: {exc}") from exc
+
+                try:
+                    os.mkdir(candidate_id, 0o700, dir_fd=runs_fd)
+                except FileExistsError:
+                    # Mark TOCTOU collision before releasing so prune never treats an unrelated dir as ours.
+                    try:
+                        _write_all_fd(cand_lock_fd, _COLLISION_LOCK_MARKER)
+                        os.fsync(cand_lock_fd)
+                    except OSError:
+                        pass
+                    _release_lock_fds([cand_lock_fd])
+                    continue
+                except OSError as exc:
+                    _release_lock_fds([cand_lock_fd])
+                    raise ReviewError(f"Failed to create run directory {candidate_id}: {exc}") from exc
+
+                cand_run_fd: int | None = None
+                try:
+                    cand_run_fd = _open_dir_nofollow(
+                        runs_fd,
+                        candidate_id,
+                        description=f"run directory {candidate_id}",
+                        allow_missing=False,
+                    )
+                    assert cand_run_fd is not None
+                    os.fchmod(cand_run_fd, 0o700)
+                except BaseException:
+                    if cand_run_fd is not None:
+                        try:
+                            os.close(cand_run_fd)
+                        except OSError:
+                            pass
+                    _release_lock_fds([cand_lock_fd])
+                    raise
+
+                active = ActiveRun(
+                    run_id=candidate_id,
+                    archive_root=self._root,
+                    root_fd=root_fd,
+                    run_fd=cand_run_fd,
+                    run_lock_fd=cand_lock_fd,
                 )
-                os.close(run_fd)
-            finally:
-                os.close(runs_fd)
+                handed_off = True
+                return active
+
+            raise ReviewError(f"Failed to allocate unique run_id after {_MAX_RUN_ID_ALLOC_ATTEMPTS} attempts.")
         finally:
-            os.close(root_fd)
-        return self._root / "runs" / run_id
+            if locks_fd is not None:
+                try:
+                    os.close(locks_fd)
+                except OSError:
+                    pass
+            if runs_fd is not None:
+                try:
+                    os.close(runs_fd)
+                except OSError:
+                    pass
+            if not handed_off:
+                try:
+                    os.close(root_fd)
+                except OSError:
+                    pass
+
+    def _validate_prune_root(self, root_fd: int) -> bool:
+        """Verify root uid ownership and archive markers; return False when archive is empty."""
+        try:
+            root_st = os.fstat(root_fd)
+        except OSError as exc:
+            raise ReviewError(f"Failed to inspect review archive root {self._root}: {exc}") from exc
+        if root_st.st_uid != os.geteuid():
+            raise ReviewError(
+                f"Refusing to prune archive {self._root}: owned by uid {root_st.st_uid}, expected {os.geteuid()}."
+            )
+        try:
+            top_entries = os.listdir(root_fd)
+        except OSError as exc:
+            raise ReviewError(f"Failed to list review archive root {self._root}: {exc}") from exc
+        if not top_entries:
+            return False
+        if not (set(top_entries) & _ARCHIVE_MARKER_NAMES):
+            raise ReviewError(
+                f"Refusing to prune {self._root}: directory is not a recognized Review Archive."
+            )
+        return True
+
+    def _collect_run_locks_for_prune(
+        self,
+        *,
+        root_fd: int,
+        run_fd: int,
+        locks_fd: int | None,
+        entry_name: str,
+        held_fds: list[int],
+    ) -> tuple[bool, str | None, int | None]:
+        """Acquire non-blocking run/session locks for one expired run directory.
+
+        Returns (expect_meta_absent, skip_bucket_or_None, updated_locks_fd).
+        """
+        try:
+            meta_lst = os.lstat("meta.json", dir_fd=run_fd)
+        except FileNotFoundError:
+            if locks_fd is None:
+                return False, "skipped_unrecognized", locks_fd
+            status, rfd = _try_lock_file_nonblocking(
+                locks_fd,
+                f"run-{entry_name}.lock",
+                create=False,
+                description=f"run lock for {entry_name}",
+            )
+            if status == "missing":
+                return False, "skipped_unrecognized", locks_fd
+            if status == "locked":
+                return False, "skipped_locked", locks_fd
+            assert rfd is not None
+            held_fds.append(rfd)
+            try:
+                if os.pread(rfd, 32, 0) == _COLLISION_LOCK_MARKER:
+                    return False, "skipped_unrecognized", locks_fd
+            except OSError:
+                return False, "skipped_unrecognized", locks_fd
+            return True, None, locks_fd
+        except OSError:
+            return False, "skipped_corrupt", locks_fd
+
+        if stat.S_ISLNK(meta_lst.st_mode):
+            raise ReviewError(f"Refusing unexpected symlink at meta.json in {entry_name}: meta.json")
+        if not stat.S_ISREG(meta_lst.st_mode):
+            return False, "skipped_corrupt", locks_fd
+
+        try:
+            meta_fd = _open_regular_readonly_nofollow(
+                run_fd,
+                "meta.json",
+                description=f"meta.json in {entry_name}",
+                allow_missing=False,
+            )
+            assert meta_fd is not None
+            raw_meta = _read_fd_text(meta_fd)
+            meta = json.loads(raw_meta)
+            reviewers = _validate_run_meta_structure(
+                meta,
+                expected_run_id=entry_name,
+                require_reviewers_key=True,
+                validate_session_ids=True,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReviewError) as exc:
+            if isinstance(exc, ReviewError) and "symlink" in str(exc).lower():
+                raise
+            return False, "skipped_corrupt", locks_fd
+
+        if locks_fd is None:
+            locks_fd = _ensure_private_subdir_fd(root_fd, "locks", description="archive locks directory")
+
+        session_locks = sorted(
+            {
+                _session_lock_filename(str(rev["name"]), str(rev["session_id"]))
+                for rev in reviewers
+                if rev.get("session_id")
+            }
+        )
+        for lock_name in (f"run-{entry_name}.lock", *session_locks):
+            status, lfd = _try_lock_file_nonblocking(
+                locks_fd,
+                lock_name,
+                create=True,
+                description=f"lock {lock_name}",
+            )
+            if status == "locked":
+                return False, "skipped_locked", locks_fd
+            assert lfd is not None
+            held_fds.append(lfd)
+        return False, None, locks_fd
+
+    def _prune_single_run(
+        self,
+        *,
+        root_fd: int,
+        runs_fd: int,
+        locks_fd: int | None,
+        entry_name: str,
+        latest_run_id: str | None,
+        cutoff: float,
+        result: dict[str, list[str]],
+    ) -> int | None:
+        """Inspect, lock, re-verify, and delete one candidate entry under runs/."""
+        try:
+            initial_st = os.lstat(entry_name, dir_fd=runs_fd)
+        except FileNotFoundError:
+            return locks_fd
+        except OSError as exc:
+            raise ReviewError(f"Failed to inspect entry {entry_name!r} in runs/: {exc}") from exc
+
+        if stat.S_ISLNK(initial_st.st_mode):
+            raise ReviewError(f"Refusing unexpected symlink at run directory: {entry_name}")
+        if not stat.S_ISDIR(initial_st.st_mode):
+            result["skipped_unrecognized"].append(entry_name)
+            return locks_fd
+        if latest_run_id is not None and entry_name == latest_run_id:
+            result["skipped_latest"].append(entry_name)
+            return locks_fd
+        if initial_st.st_mtime > cutoff:
+            return locks_fd
+        if not RUN_ID_RE.fullmatch(entry_name):
+            result["skipped_unrecognized"].append(entry_name)
+            return locks_fd
+
+        run_fd = _open_dir_nofollow(
+            runs_fd,
+            entry_name,
+            description=f"run directory {entry_name}",
+            allow_missing=True,
+        )
+        if run_fd is None:
+            return locks_fd
+
+        held_fds: list[int] = []
+        try:
+            try:
+                run_fd_st = os.fstat(run_fd)
+            except OSError as exc:
+                raise ReviewError(f"Failed to stat run directory {entry_name}: {exc}") from exc
+            pinned_dev_ino = (run_fd_st.st_dev, run_fd_st.st_ino)
+            if pinned_dev_ino != (initial_st.st_dev, initial_st.st_ino) or run_fd_st.st_mtime > cutoff:
+                return locks_fd
+
+            expect_meta_absent, skip_bucket, locks_fd = self._collect_run_locks_for_prune(
+                root_fd=root_fd,
+                run_fd=run_fd,
+                locks_fd=locks_fd,
+                entry_name=entry_name,
+                held_fds=held_fds,
+            )
+            if skip_bucket is not None:
+                result[skip_bucket].append(entry_name)
+                return locks_fd
+
+            # Re-verify latest, (st_dev, st_ino), mtime, and meta.json state under held locks.
+            if self._resolve_latest_target_run_id(root_fd, allow_missing=True) == entry_name:
+                result["skipped_latest"].append(entry_name)
+                return locks_fd
+
+            try:
+                cur_st = os.lstat(entry_name, dir_fd=runs_fd)
+            except FileNotFoundError:
+                return locks_fd
+            except OSError as exc:
+                raise ReviewError(f"Failed to re-verify run directory {entry_name}: {exc}") from exc
+            if stat.S_ISLNK(cur_st.st_mode):
+                raise ReviewError(f"Refusing unexpected symlink at run directory: {entry_name}")
+
+            try:
+                cur_fd_st = os.fstat(run_fd)
+            except OSError as exc:
+                raise ReviewError(f"Failed to re-stat run directory {entry_name}: {exc}") from exc
+            if (cur_st.st_dev, cur_st.st_ino) != pinned_dev_ino or (
+                cur_fd_st.st_dev,
+                cur_fd_st.st_ino,
+            ) != pinned_dev_ino:
+                return locks_fd
+            if cur_st.st_mtime > cutoff or cur_fd_st.st_mtime > cutoff:
+                return locks_fd
+
+            if expect_meta_absent:
+                try:
+                    os.lstat("meta.json", dir_fd=run_fd)
+                except FileNotFoundError:
+                    pass
+                else:
+                    result["skipped_locked"].append(entry_name)
+                    return locks_fd
+
+            try:
+                _empty_dir_fd(run_fd)
+                os.close(run_fd)
+                run_fd = None
+                try:
+                    final_st = os.lstat(entry_name, dir_fd=runs_fd)
+                except FileNotFoundError:
+                    final_st = None
+                if (
+                    final_st is not None
+                    and not stat.S_ISLNK(final_st.st_mode)
+                    and stat.S_ISDIR(final_st.st_mode)
+                    and (final_st.st_dev, final_st.st_ino) == pinned_dev_ino
+                ):
+                    os.rmdir(entry_name, dir_fd=runs_fd)
+                    result["deleted"].append(entry_name)
+            except OSError as exc:
+                raise ReviewError(f"Failed to remove expired run directory {entry_name}: {exc}") from exc
+            return locks_fd
+        finally:
+            _release_lock_fds(held_fds)
+            if run_fd is not None:
+                try:
+                    os.close(run_fd)
+                except OSError:
+                    pass
+
+    def _reconcile_index_under_lock(
+        self,
+        root_fd: int,
+        runs_fd: int | None,
+        *,
+        deleted: list[str],
+    ) -> None:
+        """Rebuild derived index.jsonl from authoritative surviving meta.json files when needed."""
+        existing_raw = _read_text_nofollow(
+            root_fd,
+            "index.jsonl",
+            description="archive index.jsonl",
+            allow_missing=True,
+            errors="replace",
+        )
+        surviving = _list_surviving_index_summaries(runs_fd) if runs_fd is not None else []
+        expected_raw = (
+            "\n".join(json.dumps(s, ensure_ascii=False) for s in surviving) + "\n"
+            if surviving
+            else ""
+        )
+        if deleted or (existing_raw is not None and existing_raw != expected_raw) or (existing_raw is None and surviving):
+            _atomic_write_bytes_nofollow(
+                root_fd,
+                "index.jsonl",
+                expected_raw.encode("utf-8"),
+                description="archive index.jsonl",
+            )
+
+    def prune(self, keep_days: int) -> dict[str, list[str]]:
+        """Fail-closed prune under a single .lock, reconciling index.jsonl from meta.json.
+
+        Mixed-version caveat (ADR-0002): older `--prune` implementations fail open on
+        `meta.json`-less directories and ignore `locks/run-<run_id>.lock`; this method
+        protects both old-version runs and new `ActiveRun` / crashed runs while never
+        unlinking lock files.
+        """
+        if not isinstance(keep_days, int) or isinstance(keep_days, bool) or keep_days < 0:
+            raise ReviewError("--keep-days must be >= 0")
+
+        result: dict[str, list[str]] = {
+            "deleted": [],
+            "skipped_latest": [],
+            "skipped_locked": [],
+            "skipped_corrupt": [],
+            "skipped_unrecognized": [],
+        }
+        root_fd = self._open_root_fd()
+        if root_fd is None:
+            return result
+
+        runs_fd: int | None = None
+        locks_fd: int | None = None
+        try:
+            if not self._validate_prune_root(root_fd):
+                return result
+
+            cutoff = time.time() - (keep_days * 86400)
+            with _exclusive_archive_lock(root_fd):
+                latest_run_id = self._resolve_latest_target_run_id(root_fd, allow_missing=True)
+                runs_fd = _open_dir_nofollow(
+                    root_fd,
+                    "runs",
+                    description="archive runs directory",
+                    allow_missing=True,
+                )
+                locks_fd = _open_dir_nofollow(
+                    root_fd,
+                    "locks",
+                    description="archive locks directory",
+                    allow_missing=True,
+                )
+                if runs_fd is not None:
+                    for entry_name in sorted(os.listdir(runs_fd)):
+                        locks_fd = self._prune_single_run(
+                            root_fd=root_fd,
+                            runs_fd=runs_fd,
+                            locks_fd=locks_fd,
+                            entry_name=entry_name,
+                            latest_run_id=latest_run_id,
+                            cutoff=cutoff,
+                            result=result,
+                        )
+                self._reconcile_index_under_lock(root_fd, runs_fd, deleted=result["deleted"])
+            return result
+        finally:
+            for fd in (locks_fd, runs_fd, root_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
 
 # ---------------------------------------------------------------------------
-# Archive Lookup, Index Maintenance, Resume Resolution & Prune
+# Legacy Resume Lookup Helpers (retired in #6)
 # ---------------------------------------------------------------------------
 
 def resolve_run_ref(cache_dir: Path, run_ref: str) -> Path:
@@ -2220,125 +3077,6 @@ def load_run_meta(run_dir: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ReviewError(f"Corrupted meta.json in {run_dir}")
     return data
-
-
-def read_index_entries(cache_dir: Path) -> list[dict[str, Any]]:
-    index_path = cache_dir / "index.jsonl"
-    if not index_path.is_file():
-        return []
-    return _parse_index_jsonl(index_path.read_text(encoding="utf-8", errors="replace"))
-
-
-def update_index_and_latest(cache_dir: Path, meta: dict[str, Any], update_latest: bool) -> None:
-    """Append compact summary to index.jsonl and atomically swap latest symlink under .lock."""
-    summary = {
-        "run_id": meta["run_id"],
-        "created_at": meta["created_at"],
-        "cwd": meta["cwd"],
-        "host": meta["host"],
-        "mode": meta["mode"],
-        "parent_run_id": meta.get("parent_run_id"),
-        "reviewers": [
-            {
-                "name": r["name"],
-                "status": r["status"],
-                "resumable": r["resumable"],
-                "session_id": r["session_id"],
-            }
-            for r in meta["reviewers"]
-        ],
-    }
-    index_path = cache_dir / "index.jsonl"
-    with CacheLock(cache_dir):
-        with _open_private_stream(index_path, append=True) as fh:
-            fh.write(json.dumps(summary, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        if update_latest:
-            latest_link = cache_dir / "latest"
-            tmp_link = cache_dir / f".latest.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
-            os.symlink(os.path.join("runs", meta["run_id"]), tmp_link)
-            os.replace(tmp_link, latest_link)
-
-
-def prune_archive(cache_dir: Path, keep_days: int) -> dict[str, Any]:
-    """Delete expired archived run dirs while respecting latest and active session locks."""
-    if keep_days < 0:
-        raise ReviewError("--keep-days must be >= 0")
-
-    runs_dir = cache_dir / "runs"
-    locks_dir = cache_dir / "locks"
-    cutoff = time.time() - (keep_days * 86400)
-    deleted: list[str] = []
-    skipped_locked: list[str] = []
-    skipped_latest: list[str] = []
-
-    with CacheLock(cache_dir):
-        latest_link = cache_dir / "latest"
-        latest_real: Path | None = Path(os.path.realpath(latest_link)) if latest_link.exists() or latest_link.is_symlink() else None
-
-        if runs_dir.is_dir():
-            for run_dir in sorted(runs_dir.iterdir()):
-                if not run_dir.is_dir():
-                    continue
-                run_real = Path(os.path.realpath(run_dir))
-                if latest_real is not None and run_real == latest_real:
-                    skipped_latest.append(run_dir.name)
-                    continue
-                if run_dir.stat().st_mtime > cutoff:
-                    continue
-
-                held_fds: list[int] = []
-                locked = False
-                meta_file = run_dir / "meta.json"
-                if meta_file.is_file():
-                    try:
-                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                        for rev in meta.get("reviewers", []):
-                            sid = rev.get("session_id")
-                            rname = rev.get("name")
-                            if sid and rname:
-                                res = try_lock_session_nonblocking(locks_dir, str(rname), str(sid))
-                                if res is None:
-                                    locked = True
-                                    break
-                                if res >= 0:
-                                    held_fds.append(res)
-                    except (OSError, json.JSONDecodeError):
-                        pass
-
-                try:
-                    if locked:
-                        skipped_locked.append(run_dir.name)
-                        continue
-                    shutil.rmtree(run_dir)
-                    deleted.append(run_dir.name)
-                finally:
-                    for fd in held_fds:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        finally:
-                            os.close(fd)
-
-        if deleted:
-            entries = read_index_entries(cache_dir)
-            deleted_set = set(deleted)
-            kept_lines = [
-                json.dumps(e, ensure_ascii=False)
-                for e in entries
-                if e.get("run_id") not in deleted_set
-            ]
-            index_path = cache_dir / "index.jsonl"
-            tmp_idx = cache_dir / f".index.jsonl.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
-            _write_private_text(tmp_idx, ("\n".join(kept_lines) + "\n") if kept_lines else "")
-            os.replace(tmp_idx, index_path)
-            os.chmod(index_path, 0o600)
-
-    return {
-        "deleted": deleted,
-        "skipped_latest": skipped_latest,
-        "skipped_locked": skipped_locked,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -2571,16 +3309,16 @@ def main(argv: list[str] | None = None) -> int:
     resolved_cache = archive.root
 
     if cli.mode == "prune":
-        if args.keep_days < 0:
-            raise ReviewError("--keep-days must be >= 0")
-        archive._ensure_writable_layout()
-        result = prune_archive(resolved_cache, args.keep_days)
+        result = archive.prune(args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(
-                f"Pruned {len(result['deleted'])} run(s); skipped_latest={len(result['skipped_latest'])}, "
-                f"skipped_locked={len(result['skipped_locked'])}."
+                f"Pruned {len(result['deleted'])} run(s); "
+                f"skipped_latest={len(result['skipped_latest'])}, "
+                f"skipped_locked={len(result['skipped_locked'])}, "
+                f"skipped_corrupt={len(result['skipped_corrupt'])}, "
+                f"skipped_unrecognized={len(result['skipped_unrecognized'])}."
             )
         return 0
 
@@ -2769,75 +3507,56 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _signal_handler)
 
     try:
-        run_id = _new_run_id()
-        run_dir = archive._create_run_dir(run_id)
-        request_path = run_dir / "request.md"
-        payload_path = run_dir / "payload.md"
-        _write_private_text(request_path, proposal_text.strip() + "\n")
-        _write_private_text(payload_path, assembled_prompt)
-
         saved_sessions = (
             {r["name"]: str(r["session_id"]) for r in parent_meta.get("reviewers", []) if r.get("session_id")}
             if is_resume and parent_meta is not None
             else {}
         )
 
-        def _invoke(rname: str) -> _ReviewerExecutionOutput:
-            spec = resolved_specs[rname]
-            return run_single_reviewer(
-                reviewer=rname,
-                adapter=ADAPTERS[rname],
-                bin_path=spec["bin_path"],
-                child_env=spec["child_env"],
-                resolved_cwd=resolved_cwd,
-                run_dir=run_dir,
-                payload_path=payload_path,
-                assembled_prompt=assembled_prompt,
-                model=model_map.get(rname),
-                effort=effort_val,
-                profile=effective_codex_profile if rname == "codex" else None,
-                isolated=isolated,
-                timeout=args.timeout,
-                session_id=saved_sessions.get(rname) if is_resume else None,
-                mode=mode,
-                is_resume=is_resume,
-                cli_version=spec["cli_version"],
-                smoke_attested=spec["smoke_attested"],
-            )
+        with archive.open_new_run() as active_run:
+            active_run.write_text("request.md", proposal_text.strip() + "\n")
+            active_run.write_text("payload.md", assembled_prompt)
 
-        with ThreadPoolExecutor(max_workers=len(selected_reviewers)) as pool:
-            execution_results = list(pool.map(_invoke, selected_reviewers))
+            def _invoke(rname: str) -> dict[str, Any]:
+                spec = resolved_specs[rname]
+                return run_single_reviewer(
+                    reviewer=rname,
+                    adapter=ADAPTERS[rname],
+                    bin_path=spec["bin_path"],
+                    child_env=spec["child_env"],
+                    resolved_cwd=resolved_cwd,
+                    active_run=active_run,
+                    assembled_prompt=assembled_prompt,
+                    model=model_map.get(rname),
+                    effort=effort_val,
+                    profile=effective_codex_profile if rname == "codex" else None,
+                    isolated=isolated,
+                    timeout=args.timeout,
+                    session_id=saved_sessions.get(rname) if is_resume else None,
+                    mode=mode,
+                    is_resume=is_resume,
+                    cli_version=spec["cli_version"],
+                    smoke_attested=spec["smoke_attested"],
+                )
 
-        reviewer_results = [out.record for out in execution_results]
-        materialized_responses = {
-            out.record["name"]: out.response_text
-            for out in execution_results
-            if out.response_text is not None
-        }
+            with ThreadPoolExecutor(max_workers=len(selected_reviewers)) as pool:
+                reviewer_results = list(pool.map(_invoke, selected_reviewers))
 
-        meta: dict[str, Any] = {
-            "run_id": run_id,
-            "created_at": _now_iso(),
-            "cwd": str(resolved_cwd),
-            "host": host,
-            "mode": mode,
-            "focus": args.focus,
-            "isolated": isolated,
-            "parent_run_id": parent_run_id,
-            "git_coverage": git_coverage,
-            "reviewers": reviewer_results,
-        }
-        _atomic_write_json(run_dir / "meta.json", meta)
+            meta: dict[str, Any] = {
+                "run_id": active_run.run_id,
+                "created_at": _now_iso(),
+                "cwd": str(resolved_cwd),
+                "host": host,
+                "mode": mode,
+                "focus": args.focus,
+                "isolated": isolated,
+                "parent_run_id": parent_run_id,
+                "git_coverage": git_coverage,
+                "reviewers": reviewer_results,
+            }
+            any_resumable = any(r.get("resumable") for r in reviewer_results)
+            archived_run = active_run.commit(meta, update_latest=any_resumable)
 
-        any_resumable = any(r.get("resumable") for r in reviewer_results)
-        update_index_and_latest(resolved_cache, meta, update_latest=any_resumable)
-
-        archived_run = ArchivedRun(
-            run_id=run_id,
-            archive_dir=run_dir,
-            meta=meta,
-            responses=materialized_responses,
-        )
         if args.json:
             print(json.dumps(format_json_report(archived_run, include_archive_dir=True), ensure_ascii=False, indent=2))
         else:
