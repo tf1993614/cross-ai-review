@@ -130,31 +130,21 @@ def _stderr_log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Private File / Directory Helpers & Cache Path Protection
+# Private File Helpers & Legacy Lock Placeholders (retired in #5/#6)
 # ---------------------------------------------------------------------------
 
-def ensure_dir_0700(path: Path) -> None:
-    """Create directory if missing and tighten only `path` itself to 0o700."""
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-
-
-def write_private_text(path: Path, content: str) -> None:
-    """Atomically/cleanly write UTF-8 text with 0o600 permissions, tightening existing files."""
+def _write_private_text(path: Path, content: str) -> None:
+    """Write UTF-8 text with 0o600 permissions, tightening existing files."""
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        data = content.encode("utf-8")
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
+        _write_all_fd(fd, content.encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)
 
 
-def open_private_stream(path: Path, *, append: bool = False):
+def _open_private_stream(path: Path, *, append: bool = False):
     """Open a file with 0o600 permissions and tighten existing mode via fchmod."""
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
     fd = os.open(str(path), flags, 0o600)
@@ -166,80 +156,13 @@ def open_private_stream(path: Path, *, append: bool = False):
         raise
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
+def _atomic_write_json(path: Path, payload: Any) -> None:
     """Write JSON to a temp file (0o600), fsync, and os.replace atomically."""
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}")
     encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    write_private_text(tmp_path, encoded)
+    _write_private_text(tmp_path, encoded)
     os.replace(tmp_path, path)
     os.chmod(path, 0o600)
-
-
-def is_same_or_inside(parent: Path, candidate: Path) -> bool:
-    """Return True if candidate == parent or candidate lies beneath parent."""
-    try:
-        common = Path(os.path.commonpath([str(parent), str(candidate)]))
-    except ValueError:
-        return False
-    return common == parent
-
-
-def detect_git_root(resolved_cwd: Path) -> Path | None:
-    """Return canonical Git top-level directory for resolved_cwd, or None."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(resolved_cwd), "-c", "core.fsmonitor=", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    top = proc.stdout.strip()
-    return Path(os.path.realpath(top)) if top else None
-
-
-def resolve_and_validate_paths(cwd_raw: str, cache_dir_raw: str) -> tuple[Path, Path, Path | None]:
-    """Validate target cwd and cache_dir BEFORE any mkdir/chmod occurs."""
-    cwd_expanded = os.path.expanduser(cwd_raw)
-    if not os.path.exists(cwd_expanded):
-        raise ReviewError(f"--cwd does not exist: {cwd_raw}")
-    if not os.path.isdir(cwd_expanded):
-        raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
-    resolved_cwd = Path(os.path.realpath(cwd_expanded))
-    resolved_cache = Path(os.path.realpath(os.path.expanduser(cache_dir_raw)))
-
-    git_root = detect_git_root(resolved_cwd)
-    if git_root is not None:
-        if is_same_or_inside(git_root, resolved_cache):
-            raise ReviewError(
-                f"Refusing --cache-dir {resolved_cache} because it lies at or inside target Git repository {git_root} (violates workspace hygiene)."
-            )
-    else:
-        if resolved_cache == resolved_cwd:
-            raise ReviewError(f"Refusing --cache-dir equal to target working directory {resolved_cwd}.")
-        if is_same_or_inside(resolved_cwd, resolved_cache):
-            xdg_raw = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
-            xdg_cache_root = Path(os.path.realpath(os.path.expanduser(xdg_raw)))
-            if not is_same_or_inside(xdg_cache_root, resolved_cache):
-                raise ReviewError(
-                    f"Refusing --cache-dir {resolved_cache} inside non-Git working directory {resolved_cwd} (outside XDG cache root {xdg_cache_root})."
-                )
-    return resolved_cwd, resolved_cache, git_root
-
-
-def init_cache_tree(resolved_cache: Path) -> tuple[Path, Path]:
-    """Initialize cache root, runs/, and locks/ directories with strict 0o700 permissions."""
-    ensure_dir_0700(resolved_cache)
-    runs_dir = resolved_cache / "runs"
-    locks_dir = resolved_cache / "locks"
-    ensure_dir_0700(runs_dir)
-    ensure_dir_0700(locks_dir)
-    return runs_dir, locks_dir
 
 
 class CacheLock:
@@ -413,39 +336,6 @@ def get_cli_version(backend: str, bin_path: Path, child_env: dict[str, str]) -> 
         raise ReviewError(f"Failed to query {backend} --version: {exc}") from exc
     out = (proc.stdout or proc.stderr or "").strip().splitlines()
     return out[0].strip() if out else "unknown"
-
-
-def load_verified_backends(cache_dir: Path) -> dict[str, Any]:
-    """Read version-bound smoke attestation records from verified_backends.json."""
-    attest_path = cache_dir / "verified_backends.json"
-    if not attest_path.is_file():
-        return {}
-    try:
-        data = json.loads(attest_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def write_verified_backend(
-    cache_dir: Path,
-    backend: str,
-    cli_version: str,
-    bin_path: Path,
-    checks: dict[str, Any],
-) -> None:
-    """Update verified_backends.json under global cache lock."""
-    attest_path = cache_dir / "verified_backends.json"
-    with CacheLock(cache_dir):
-        data = load_verified_backends(cache_dir)
-        data[backend] = {
-            "cli_version": cli_version,
-            "binary_path": str(bin_path),
-            "smoke_passed": True,
-            "verified_at": _now_iso(),
-            "checks": checks,
-        }
-        atomic_write_json(attest_path, data)
 
 
 # ---------------------------------------------------------------------------
@@ -1299,8 +1189,8 @@ def run_single_reviewer(
     pgid: int | None = None
 
     try:
-        raw_fh = open_private_stream(raw_path)
-        err_fh = open_private_stream(stderr_path)
+        raw_fh = _open_private_stream(raw_path)
+        err_fh = _open_private_stream(stderr_path)
         if adapter.uses_stdin_file:
             stdin_fh = open(payload_path, "rb")
             stdin_arg: Any = stdin_fh
@@ -1384,7 +1274,7 @@ def run_single_reviewer(
     materialized_response: str | None = None
     if parsed.text.strip():
         materialized_response = parsed.text.strip() + "\n"
-        write_private_text(response_path, materialized_response)
+        _write_private_text(response_path, materialized_response)
         saved_resp_name = response_path.name
 
     return _ReviewerExecutionOutput(
@@ -1416,8 +1306,173 @@ def run_single_reviewer(
 
 
 # ---------------------------------------------------------------------------
-# Read-Only Review Archive & Containment
+# Review Archive, Workspace Hygiene & Containment
 # ---------------------------------------------------------------------------
+
+_NON_GIT_STDERR_PREFIXES: tuple[str, ...] = (
+    "fatal: not a git repository (or any of the parent directories):",
+    "fatal: not a git repository (or any parent up to mount point ",
+)
+
+
+def _is_same_or_inside(parent: Path, candidate: Path) -> bool:
+    """Return True if candidate == parent or candidate lies beneath parent."""
+    try:
+        common = Path(os.path.commonpath([str(parent), str(candidate)]))
+    except ValueError:
+        return False
+    return common == parent
+
+
+def _is_genuine_non_git_error(returncode: int, stderr_text: str) -> bool:
+    """Return True only when git rev-parse failed strictly because cwd is outside any Git repo."""
+    if returncode != 128:
+        return False
+    lines = [line.strip() for line in stderr_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if any(line.lower().startswith("error:") for line in lines):
+        return False
+    fatal_lines = [line for line in lines if line.lower().startswith("fatal:")]
+    if len(fatal_lines) != 1:
+        return False
+    return fatal_lines[0].lower().startswith(_NON_GIT_STDERR_PREFIXES)
+
+
+def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
+    """Fail fast if an ancestor .git entry exists but is unreadable/unsearchable."""
+    if os.environ.get("GIT_DIR"):
+        return
+    across_fs = os.environ.get("GIT_DISCOVERY_ACROSS_FILESYSTEM", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    ceilings_raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    ceilings = {
+        Path(os.path.realpath(entry))
+        for entry in ceilings_raw.split(os.pathsep)
+        if entry and os.path.isabs(entry)
+    }
+    try:
+        cwd_dev = os.stat(resolved_cwd).st_dev
+    except OSError as exc:
+        raise ReviewError(f"Failed to stat working directory {resolved_cwd}: {exc}") from exc
+
+    cur = resolved_cwd
+    while True:
+        if cur != resolved_cwd and cur in ceilings:
+            break
+        if not across_fs:
+            try:
+                if os.stat(cur).st_dev != cwd_dev:
+                    break
+            except OSError as exc:
+                raise ReviewError(f"Failed to stat ancestor directory {cur}: {exc}") from exc
+
+        dot_git = cur / ".git"
+        try:
+            st = os.lstat(dot_git)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ReviewError(f"Failed to inspect Git metadata at {dot_git}: {exc}") from exc
+        else:
+            if stat.S_ISDIR(st.st_mode):
+                if not os.access(dot_git, os.R_OK | os.X_OK):
+                    raise ReviewError(f"Inaccessible Git metadata directory: {dot_git}")
+                head_path = dot_git / "HEAD"
+                try:
+                    head_st = os.lstat(head_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise ReviewError(f"Failed to inspect Git HEAD at {head_path}: {exc}") from exc
+                else:
+                    if stat.S_ISREG(head_st.st_mode) and not os.access(head_path, os.R_OK):
+                        raise ReviewError(f"Unreadable Git HEAD file: {head_path}")
+            elif stat.S_ISREG(st.st_mode) and not os.access(dot_git, os.R_OK):
+                raise ReviewError(f"Unreadable Git metadata file: {dot_git}")
+
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def _discover_git_root(resolved_cwd: Path) -> Path | None:
+    """Discover canonical Git top-level directory for resolved_cwd, failing fast on operational errors."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(resolved_cwd),
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "core.quotepath=false",
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            capture_output=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANGUAGE": "C"},
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReviewError(f"Failed to discover Git root for {resolved_cwd}: {exc}") from exc
+    if proc.returncode == 0:
+        top = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
+        if not top:
+            raise ReviewError(f"Git root discovery returned empty output for {resolved_cwd}.")
+        return Path(os.path.realpath(top))
+
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+    if _is_genuine_non_git_error(proc.returncode, stderr_text):
+        _check_inaccessible_ancestor_git(resolved_cwd)
+        return None
+    raise ReviewError(
+        f"Git root discovery failed for {resolved_cwd} (exit {proc.returncode}): {stderr_text or 'unknown error'}"
+    )
+
+
+def _validate_workspace_hygiene(
+    cwd: Path | str, cache_dir: Path | str
+) -> tuple[Path, Path, Path | None]:
+    """Validate Workspace Hygiene for cwd and cache_dir without creating directories."""
+    cache_raw = str(cache_dir)
+    if not cache_raw.strip():
+        raise ReviewError("Archive cache_dir must be non-empty.")
+
+    cwd_raw = str(cwd)
+    cwd_expanded = os.path.expanduser(cwd_raw)
+    if not os.path.exists(cwd_expanded):
+        raise ReviewError(f"--cwd does not exist: {cwd_raw}")
+    if not os.path.isdir(cwd_expanded):
+        raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
+    resolved_cwd = Path(os.path.realpath(cwd_expanded))
+    resolved_cache = Path(os.path.realpath(os.path.expanduser(cache_raw)))
+
+    git_root = _discover_git_root(resolved_cwd)
+    if git_root is not None:
+        if _is_same_or_inside(git_root, resolved_cache):
+            raise ReviewError(
+                f"Refusing --cache-dir {resolved_cache} because it lies at or inside target Git repository {git_root} (violates workspace hygiene)."
+            )
+    else:
+        if resolved_cache == resolved_cwd:
+            raise ReviewError(f"Refusing --cache-dir equal to target working directory {resolved_cwd}.")
+        if _is_same_or_inside(resolved_cwd, resolved_cache):
+            xdg_raw = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
+            xdg_cache_root = Path(os.path.realpath(os.path.expanduser(xdg_raw)))
+            if not _is_same_or_inside(xdg_cache_root, resolved_cache):
+                raise ReviewError(
+                    f"Refusing --cache-dir {resolved_cache} inside non-Git working directory {resolved_cwd} (outside XDG cache root {xdg_cache_root})."
+                )
+    return resolved_cwd, resolved_cache, git_root
+
 
 def _reject_raw_session_ref(ref: str) -> None:
     if ":" in ref and ref.split(":", 1)[0] in VALID_BACKENDS:
@@ -1546,6 +1601,204 @@ def _read_text_nofollow(
         return _read_fd_text(fd, errors=errors)
     except (OSError, UnicodeDecodeError) as exc:
         raise ReviewError(f"Failed to read {description}: {exc}") from exc
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Write all bytes in `data` to `fd`, retrying partial writes."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def _ensure_private_root_fd(root: Path) -> int:
+    """Create/open archive root at 0o700 without modifying existing ancestor permissions."""
+    parent = root.parent
+    if parent != root:
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ReviewError(f"Failed to prepare parent directory for archive {root}: {exc}") from exc
+    try:
+        os.mkdir(str(root), 0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ReviewError(f"Failed to create archive root {root}: {exc}") from exc
+
+    try:
+        root_fd = os.open(
+            str(root),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and root.is_symlink()):
+            raise ReviewError(f"Refusing unexpected symlink at archive root: {root}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ReviewError(f"Expected directory at archive root: {root}") from exc
+        raise ReviewError(f"Failed to open archive root {root}: {exc}") from exc
+
+    try:
+        os.fchmod(root_fd, 0o700)
+    except OSError as exc:
+        os.close(root_fd)
+        raise ReviewError(f"Failed to tighten permissions on archive root {root}: {exc}") from exc
+    return root_fd
+
+
+def _ensure_private_subdir_fd(parent_fd: int, name: str, *, description: str) -> int:
+    """Create/open a child directory at 0o700 via dir_fd without following symlinks."""
+    _validate_plain_basename(name, field_name=description)
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ReviewError(f"Failed to create {description} {name!r}: {exc}") from exc
+
+    dir_fd = _open_dir_nofollow(parent_fd, name, description=description, allow_missing=False)
+    assert dir_fd is not None
+    try:
+        os.fchmod(dir_fd, 0o700)
+    except OSError as exc:
+        os.close(dir_fd)
+        raise ReviewError(f"Failed to tighten permissions on {description} {name!r}: {exc}") from exc
+    return dir_fd
+
+
+def _ensure_writable_layout_fd(root: Path) -> int:
+    """Ensure archive root, runs/, and locks/ exist at 0o700 and return open root_fd."""
+    root_fd = _ensure_private_root_fd(root)
+    try:
+        for subdir, desc in (("runs", "archive runs directory"), ("locks", "archive locks directory")):
+            sub_fd = _ensure_private_subdir_fd(root_fd, subdir, description=desc)
+            os.close(sub_fd)
+    except BaseException:
+        os.close(root_fd)
+        raise
+    return root_fd
+
+
+@contextmanager
+def _exclusive_archive_lock(root_fd: int) -> Iterator[None]:
+    """Acquire exclusive flock on archive .lock without following symlinks or blocking on FIFOs."""
+    try:
+        lock_fd = os.open(
+            ".lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o600,
+            dir_fd=root_fd,
+        )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ReviewError("Refusing unexpected symlink at archive .lock: .lock") from exc
+        if exc.errno == errno.EISDIR:
+            raise ReviewError("Expected regular file at archive .lock: .lock") from exc
+        raise ReviewError(f"Failed to open archive .lock: {exc}") from exc
+
+    try:
+        try:
+            st = os.fstat(lock_fd)
+        except OSError as exc:
+            raise ReviewError(f"Failed to stat archive .lock: {exc}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ReviewError("Expected regular file at archive .lock: .lock")
+        try:
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise ReviewError(f"Failed to lock archive .lock: {exc}") from exc
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(lock_fd)
+
+
+def _read_attestations_unlocked(root_fd: int) -> dict[str, Any]:
+    """Read verified_backends.json under an already-held shared or exclusive archive lock."""
+    fd = _open_regular_readonly_nofollow(
+        root_fd,
+        "verified_backends.json",
+        description="archive verified_backends.json",
+        allow_missing=True,
+    )
+    if fd is None:
+        return {}
+    try:
+        raw = _read_fd_text(fd)
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        _stderr_log("warning: ignoring malformed verified_backends.json")
+        return {}
+    except OSError as exc:
+        raise ReviewError(f"Failed to read archive verified_backends.json: {exc}") from exc
+    if not isinstance(data, dict):
+        _stderr_log("warning: ignoring non-object verified_backends.json")
+        return {}
+    return data
+
+
+def _atomic_write_json_nofollow(
+    dir_fd: int,
+    name: str,
+    payload: Any,
+    *,
+    description: str,
+) -> None:
+    """Atomically write 0o600 JSON using dir_fd without following symlinks or non-regular files."""
+    _validate_plain_basename(name, field_name=description)
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise ReviewError(f"Failed to inspect {description} {name!r}: {exc}") from exc
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ReviewError(f"Expected regular file at {description}: {name}")
+
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp_name = f".{name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+    tmp_fd: int | None = None
+    replaced = False
+    try:
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        os.fchmod(tmp_fd, 0o600)
+        _write_all_fd(tmp_fd, encoded)
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = None
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    except OSError as exc:
+        raise ReviewError(f"Failed to write {description} {name!r}: {exc}") from exc
+    finally:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
 
 
 def _parse_index_jsonl(raw: str) -> list[dict[str, Any]]:
@@ -1691,26 +1944,7 @@ class ReadOnlyArchive:
             return {}
         try:
             with self._shared_archive_lock(root_fd):
-                fd = _open_regular_readonly_nofollow(
-                    root_fd,
-                    "verified_backends.json",
-                    description="archive verified_backends.json",
-                    allow_missing=True,
-                )
-                if fd is None:
-                    return {}
-                try:
-                    raw = _read_fd_text(fd)
-                    data = json.loads(raw)
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    _stderr_log("warning: ignoring malformed verified_backends.json")
-                    return {}
-                except OSError as exc:
-                    raise ReviewError(f"Failed to read archive verified_backends.json: {exc}") from exc
-                if not isinstance(data, dict):
-                    _stderr_log("warning: ignoring non-object verified_backends.json")
-                    return {}
-                return data
+                return _read_attestations_unlocked(root_fd)
         finally:
             os.close(root_fd)
 
@@ -1802,12 +2036,103 @@ class ReadOnlyArchive:
 
 
 class ReviewArchive(ReadOnlyArchive):
-    """Capability-split Review Archive entry point."""
+    """Capability-split writable Review Archive enforcing Workspace Hygiene."""
+
+    def __init__(self, resolved_cache: Path, *, cwd: Path, git_root: Path | None) -> None:
+        super().__init__(resolved_cache)
+        self._cwd = cwd
+        self._git_root = git_root
+
+    @property
+    def cwd(self) -> Path:
+        return self._cwd
+
+    @property
+    def git_root(self) -> Path | None:
+        return self._git_root
 
     @classmethod
     def open_readonly(cls, cache_dir: Path | str) -> ReadOnlyArchive:
         """Open an archive strictly for non-mutating reads without --cwd validation."""
         return ReadOnlyArchive(cache_dir)
+
+    @classmethod
+    def open(cls, cwd: Path | str, cache_dir: Path | str) -> "ReviewArchive":
+        """Open a writable Review Archive, validating Workspace Hygiene eagerly."""
+        resolved_cwd, resolved_cache, git_root = _validate_workspace_hygiene(cwd, cache_dir)
+        return cls(resolved_cache, cwd=resolved_cwd, git_root=git_root)
+
+    @classmethod
+    def record_attestation(
+        cls,
+        cache_dir: Path | str,
+        reviewer: str,
+        cli_version: str,
+        binary_path: Path | str,
+        checks: Mapping[str, Any],
+    ) -> None:
+        """Persist a smoke-test Attestation record atomically under a single archive .lock."""
+        cache_raw = str(cache_dir)
+        if not cache_raw.strip():
+            raise ReviewError("Archive cache_dir must be non-empty.")
+        if reviewer not in VALID_BACKENDS:
+            raise ReviewError(f"Unknown reviewer {reviewer!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
+        if not isinstance(cli_version, str) or not cli_version.strip():
+            raise ReviewError("Attestation cli_version must be a non-empty string.")
+        if not isinstance(checks, Mapping):
+            raise ReviewError("Attestation checks must be a mapping.")
+
+        root = Path(os.path.realpath(os.path.expanduser(cache_raw)))
+        root_fd = _ensure_writable_layout_fd(root)
+        try:
+            with _exclusive_archive_lock(root_fd):
+                data = _read_attestations_unlocked(root_fd)
+                data[reviewer] = {
+                    "cli_version": cli_version.strip(),
+                    "binary_path": str(binary_path),
+                    "smoke_passed": True,
+                    "verified_at": _now_iso(),
+                    "checks": dict(checks),
+                }
+                _atomic_write_json_nofollow(
+                    root_fd,
+                    "verified_backends.json",
+                    data,
+                    description="archive verified_backends.json",
+                )
+        finally:
+            os.close(root_fd)
+
+    def _ensure_writable_layout(self) -> tuple[Path, Path]:
+        """Lazily create/tighten archive root, runs/, and locks/ to 0o700."""
+        root_fd = _ensure_writable_layout_fd(self._root)
+        os.close(root_fd)
+        return self._root / "runs", self._root / "locks"
+
+    def _create_run_dir(self, run_id: str) -> Path:
+        """Create/tighten runs/<run_id> at 0o700 using dir_fd and O_NOFOLLOW."""
+        _validate_run_id(run_id)
+        root_fd = _ensure_writable_layout_fd(self._root)
+        try:
+            runs_fd = _open_dir_nofollow(
+                root_fd,
+                "runs",
+                description="archive runs directory",
+                allow_missing=False,
+            )
+            assert runs_fd is not None
+            try:
+                run_fd = _ensure_private_subdir_fd(
+                    runs_fd,
+                    run_id,
+                    description=f"run directory {run_id}",
+                )
+                os.close(run_fd)
+            finally:
+                os.close(runs_fd)
+        finally:
+            os.close(root_fd)
+        return self._root / "runs" / run_id
 
 
 # ---------------------------------------------------------------------------
@@ -1872,7 +2197,7 @@ def update_index_and_latest(cache_dir: Path, meta: dict[str, Any], update_latest
     }
     index_path = cache_dir / "index.jsonl"
     with CacheLock(cache_dir):
-        with open_private_stream(index_path, append=True) as fh:
+        with _open_private_stream(index_path, append=True) as fh:
             fh.write(json.dumps(summary, ensure_ascii=False) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
@@ -1952,7 +2277,7 @@ def prune_archive(cache_dir: Path, keep_days: int) -> dict[str, Any]:
             ]
             index_path = cache_dir / "index.jsonl"
             tmp_idx = cache_dir / f".index.jsonl.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
-            write_private_text(tmp_idx, ("\n".join(kept_lines) + "\n") if kept_lines else "")
+            _write_private_text(tmp_idx, ("\n".join(kept_lines) + "\n") if kept_lines else "")
             os.replace(tmp_idx, index_path)
             os.chmod(index_path, 0o600)
 
@@ -2188,10 +2513,14 @@ def main(argv: list[str] | None = None) -> int:
             print(format_markdown_report(archived), end="")
         return 0
 
-    resolved_cwd, resolved_cache, _ = resolve_and_validate_paths(args.cwd, args.cache_dir)
-    runs_dir, locks_dir = init_cache_tree(resolved_cache)
+    archive = ReviewArchive.open(args.cwd, args.cache_dir)
+    resolved_cwd = archive.cwd
+    resolved_cache = archive.root
 
     if cli.mode == "prune":
+        if args.keep_days < 0:
+            raise ReviewError("--keep-days must be >= 0")
+        archive._ensure_writable_layout()
         result = prune_archive(resolved_cache, args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -2311,7 +2640,7 @@ def main(argv: list[str] | None = None) -> int:
     effort_val = args.effort.strip() or None
 
     # Resolve binaries, child environments, CLI versions & attestation gate BEFORE reading input or creating run dir
-    attestations = load_verified_backends(resolved_cache)
+    attestations = archive.load_attestations()
     resolved_specs: dict[str, dict[str, Any]] = {}
     for rname in selected_reviewers:
         bin_path = resolve_binary(rname)
@@ -2367,6 +2696,7 @@ def main(argv: list[str] | None = None) -> int:
     # Acquire per-session locks for resume BEFORE creating new run dir
     session_locks: list[SessionLock] = []
     if is_resume and parent_meta is not None:
+        _, locks_dir = archive._ensure_writable_layout()
         saved_by_name = {r["name"]: r for r in parent_meta.get("reviewers", [])}
         try:
             for rname in selected_reviewers:
@@ -2387,12 +2717,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         run_id = _new_run_id()
-        run_dir = runs_dir / run_id
-        ensure_dir_0700(run_dir)
+        run_dir = archive._create_run_dir(run_id)
         request_path = run_dir / "request.md"
         payload_path = run_dir / "payload.md"
-        write_private_text(request_path, proposal_text.strip() + "\n")
-        write_private_text(payload_path, assembled_prompt)
+        _write_private_text(request_path, proposal_text.strip() + "\n")
+        _write_private_text(payload_path, assembled_prompt)
 
         saved_sessions = (
             {r["name"]: str(r["session_id"]) for r in parent_meta.get("reviewers", []) if r.get("session_id")}
@@ -2445,7 +2774,7 @@ def main(argv: list[str] | None = None) -> int:
             "git_coverage": git_coverage,
             "reviewers": reviewer_results,
         }
-        atomic_write_json(run_dir / "meta.json", meta)
+        _atomic_write_json(run_dir / "meta.json", meta)
 
         any_resumable = any(r.get("resumable") for r in reviewer_results)
         update_index_and_latest(resolved_cache, meta, update_latest=any_resumable)

@@ -245,7 +245,7 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
             print(f"Codex deepseek profile Turn 1+2 PASSED (tag={tag_ds}).", flush=True)
 
     checks = {"default_new_and_resume": True, "cwd_mismatch_rejected": True, "deepseek_new_and_resume": deepseek_checked, "readonly_enforced": True}
-    review.write_verified_backend(cache_dir, "codex", cli_ver, bin_path, checks)
+    review.ReviewArchive.record_attestation(cache_dir, "codex", cli_ver, bin_path, checks)
     return {"cli_version": cli_ver, "checks": checks}
 
 
@@ -323,7 +323,7 @@ def smoke_agy(cache_dir: Path) -> dict[str, Any]:
         print(f"Agy Turn 1+2 PASSED (tag={release_tag}, version={cli_ver}).", flush=True)
 
     checks = {"short_zh_new_and_resume": True, "size_limit_rejected": True, "readonly_enforced": True}
-    review.write_verified_backend(cache_dir, "agy", cli_ver, bin_path, checks)
+    review.ReviewArchive.record_attestation(cache_dir, "agy", cli_ver, bin_path, checks)
     return {"cli_version": cli_ver, "checks": checks}
 
 
@@ -416,7 +416,7 @@ def smoke_claude(cache_dir: Path) -> dict[str, Any]:
         print(f"Claude Turn 1+2 + --isolated PASSED (tag={release_tag}, version={cli_ver}).", flush=True)
 
     checks = {"default_new_and_resume": True, "project_hooks_and_mcp_excluded": True, "isolated_verified": True}
-    review.write_verified_backend(cache_dir, "claude", cli_ver, bin_path, checks)
+    review.ReviewArchive.record_attestation(cache_dir, "claude", cli_ver, bin_path, checks)
     return {"cli_version": cli_ver, "checks": checks}
 
 
@@ -432,7 +432,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cache_dir = Path(os.path.realpath(os.path.expanduser(args.cache_dir)))
-    review.init_cache_tree(cache_dir)
 
     targets = [b.strip() for b in args.backends.split(",") if b.strip()]
     summary: dict[str, Any] = {}

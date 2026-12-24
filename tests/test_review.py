@@ -78,73 +78,6 @@ def _create_mock_bin(directory: Path, name: str, script_body: str) -> Path:
     return path
 
 
-class CacheAndPathTests(unittest.TestCase):
-    def test_git_root_and_subdir_reject_cache_inside_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            repo = root / "repo"
-            sub = repo / "skills" / "demo"
-            sub.mkdir(parents=True)
-            self.assertEqual(_git(repo, "init").returncode, 0)
-
-            bad_cache = repo / ".review-cache"
-            with self.assertRaises(review.ReviewError):
-                review.resolve_and_validate_paths(str(sub), str(bad_cache))
-            self.assertFalse(bad_cache.exists())
-
-            with self.assertRaises(review.ReviewError):
-                review.resolve_and_validate_paths(str(repo), str(repo))
-
-            good_cache = root / "outside-cache"
-            rcwd, rcache, git_root = review.resolve_and_validate_paths(str(sub), str(good_cache))
-            self.assertEqual(rcwd, Path(os.path.realpath(sub)))
-            self.assertEqual(rcache, Path(os.path.realpath(good_cache)))
-            self.assertEqual(git_root, Path(os.path.realpath(repo)))
-
-    def test_non_git_home_allows_xdg_cache_and_rejects_arbitrary_subdir(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            fake_home = root / "home"
-            xdg = fake_home / ".cache"
-            fake_home.mkdir()
-            xdg.mkdir()
-            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "XDG_CACHE_HOME": str(xdg)}):
-                rcwd, rcache, git_root = review.resolve_and_validate_paths(
-                    str(fake_home), str(xdg / "cross-ai-review")
-                )
-                self.assertIsNone(git_root)
-                self.assertEqual(rcwd, Path(os.path.realpath(fake_home)))
-                self.assertEqual(rcache, Path(os.path.realpath(xdg / "cross-ai-review")))
-
-                with self.assertRaises(review.ReviewError):
-                    review.resolve_and_validate_paths(str(fake_home), str(fake_home / "bad-cache"))
-
-                with self.assertRaises(review.ReviewError):
-                    review.resolve_and_validate_paths(str(fake_home), str(fake_home))
-
-    def test_permissions_tightened_without_chmodding_ancestors(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ancestor = root / "ancestor"
-            ancestor.mkdir(mode=0o755)
-            os.chmod(ancestor, 0o755)
-            cache = ancestor / "cache"
-            cache.mkdir(mode=0o755)
-            os.chmod(cache, 0o755)
-            loose_file = cache / "index.jsonl"
-            loose_file.write_text("", encoding="utf-8")
-            os.chmod(loose_file, 0o644)
-
-            runs_dir, locks_dir = review.init_cache_tree(cache)
-            self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o755)
-            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(runs_dir.stat().st_mode), 0o700)
-            self.assertEqual(stat.S_IMODE(locks_dir.stat().st_mode), 0o700)
-
-            review.write_private_text(loose_file, "{}\n")
-            self.assertEqual(stat.S_IMODE(loose_file.stat().st_mode), 0o600)
-
-
 class HostEnvAndGateTests(unittest.TestCase):
     def test_conflicting_host_env_fails_unless_explicit(self) -> None:
         env = {"ANTIGRAVITY_AGENT": "1", "CODEX_THREAD_ID": "abc"}
@@ -215,11 +148,12 @@ print(json.dumps({{"type": "turn.completed", "usage": {{}}}}))
                 env_patch[k] = ""
 
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                # Missing attestation rejects --reviewer auto
+                # Missing attestation rejects --reviewer auto before creating any archive dirs
                 with mock.patch("sys.stdin", io.StringIO("Test plan")):
                     with self.assertRaises(review.ReviewError) as ctx:
                         review.main(["--host", "agy", "--cwd", str(cwd), "--cache-dir", str(cache)])
                     self.assertIn("no matching live smoke attestation", str(ctx.exception))
+                self.assertFalse(cache.exists())
 
                 # Explicit --reviewer codex succeeds even without attestation (warns & marks smoke_attested=False)
                 with mock.patch("sys.stdin", io.StringIO("Test plan")):
@@ -227,13 +161,13 @@ print(json.dumps({{"type": "turn.completed", "usage": {{}}}}))
                     self.assertEqual(rc, 0)
 
                 # Write drifted attestation version -> auto still rejects
-                review.write_verified_backend(cache, "codex", "codex-cli 0.178.0", bin_dir / "codex", {})
+                review.ReviewArchive.record_attestation(cache, "codex", "codex-cli 0.178.0", bin_dir / "codex", {})
                 with mock.patch("sys.stdin", io.StringIO("Test plan")):
                     with self.assertRaises(review.ReviewError):
                         review.main(["--host", "agy", "--cwd", str(cwd), "--cache-dir", str(cache)])
 
                 # Matching version -> auto passes!
-                review.write_verified_backend(cache, "codex", "codex-cli 0.179.0", bin_dir / "codex", {})
+                review.ReviewArchive.record_attestation(cache, "codex", "codex-cli 0.179.0", bin_dir / "codex", {})
                 with mock.patch("sys.stdin", io.StringIO("Test plan")):
                     rc = review.main(["--host", "agy", "--cwd", str(cwd), "--cache-dir", str(cache)])
                     self.assertEqual(rc, 0)
@@ -962,35 +896,40 @@ time.sleep(5)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cache = root / "cache"
-            runs_dir, locks_dir = review.init_cache_tree(cache)
+            runs_dir = cache / "runs"
+            locks_dir = cache / "locks"
+            runs_dir.mkdir(parents=True)
+            locks_dir.mkdir(parents=True)
 
             old1 = runs_dir / "20260101-000001-aaaaaa"
             old2 = runs_dir / "20260101-000002-bbbbbb"
             latest_run = runs_dir / "20261223-120000-cccccc"
             for d, sid in ((old1, "s1"), (old2, "s2"), (latest_run, "s3")):
                 d.mkdir()
-                review.atomic_write_json(
-                    d / "meta.json",
-                    {
-                        "run_id": d.name,
-                        "created_at": "2026-01-01T00:00:00+00:00",
-                        "cwd": str(root),
-                        "host": "agy",
-                        "mode": "plan",
-                        "reviewers": [{"name": "codex", "status": "ok", "resumable": True, "session_id": sid}],
-                    },
+                (d / "meta.json").write_text(
+                    json.dumps(
+                        {
+                            "run_id": d.name,
+                            "created_at": "2026-01-01T00:00:00+00:00",
+                            "cwd": str(root),
+                            "host": "agy",
+                            "mode": "plan",
+                            "reviewers": [{"name": "codex", "status": "ok", "resumable": True, "session_id": sid}],
+                        }
+                    ),
+                    encoding="utf-8",
                 )
                 os.utime(d, (1700000000, 1700000000))
 
             os.symlink(os.path.join("runs", latest_run.name), cache / "latest")
-            review.write_private_text(
-                cache / "index.jsonl",
+            (cache / "index.jsonl").write_text(
                 json.dumps({"run_id": old1.name})
                 + "\n{broken json\n"
                 + json.dumps({"run_id": old2.name})
                 + "\n"
                 + json.dumps({"run_id": latest_run.name})
                 + "\n",
+                encoding="utf-8",
             )
             entries = review.read_index_entries(cache)
             self.assertEqual([e["run_id"] for e in entries], [old1.name, old2.name, latest_run.name])
@@ -1421,6 +1360,45 @@ def _snapshot_archive_state(cache_dir: Path) -> dict[str, tuple[str, int, bytes 
     return state
 
 
+def _spawn_lock_holder(
+    test_case: unittest.TestCase,
+    lock_path: Path,
+    mode: str,
+    *,
+    allow_create: bool = False,
+) -> subprocess.Popen[str]:
+    """Spawn a helper process holding an fcntl flock until stdin closes."""
+    flock_flag = "LOCK_EX" if mode == "EX" else "LOCK_SH"
+    open_flags = "os.O_CREAT | os.O_RDWR" if allow_create else "os.O_RDONLY"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"""
+import fcntl, os, sys
+fd = os.open({str(lock_path)!r}, {open_flags}, 0o600)
+fcntl.flock(fd, fcntl.{flock_flag} | fcntl.LOCK_NB)
+print("LOCKED", flush=True)
+sys.stdin.readline()
+fcntl.flock(fd, fcntl.LOCK_UN)
+os.close(fd)
+""",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    ready = proc.stdout.readline().strip()
+    if ready != "LOCKED":
+        if proc.poll() is None:
+            proc.kill()
+        _, stderr_out = proc.communicate(timeout=5)
+        test_case.fail(f"Lock holder failed (ready={ready!r}): {stderr_out}")
+    return proc
+
+
 class ReadOnlyArchiveTests(unittest.TestCase):
     def test_absent_and_non_dir_archive_returns_empty_or_raises_without_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1481,36 +1459,6 @@ class ReadOnlyArchiveTests(unittest.TestCase):
             self.assertFalse((cache / "locks").exists())
             self.assertEqual(_snapshot_archive_state(cache), before)
 
-    def _spawn_lock_holder(self, lock_path: Path, mode: str) -> subprocess.Popen[str]:
-        flock_flag = "LOCK_EX" if mode == "EX" else "LOCK_SH"
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                f"""
-import fcntl, os, sys
-fd = os.open({str(lock_path)!r}, os.O_RDONLY)
-fcntl.flock(fd, fcntl.{flock_flag} | fcntl.LOCK_NB)
-print("LOCKED", flush=True)
-sys.stdin.readline()
-fcntl.flock(fd, fcntl.LOCK_UN)
-os.close(fd)
-""",
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert proc.stdout is not None
-        ready = proc.stdout.readline().strip()
-        if ready != "LOCKED":
-            if proc.poll() is None:
-                proc.kill()
-            _, stderr_out = proc.communicate(timeout=5)
-            self.fail(f"Lock holder failed (ready={ready!r}): {stderr_out}")
-        return proc
-
     def test_existing_readonly_lock_enforces_shared_lock_across_reads(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1528,7 +1476,7 @@ os.close(fd)
             )
             for op_name, reader_fn in readers:
                 with self.subTest(op=op_name):
-                    holder = self._spawn_lock_holder(lock_path, "EX")
+                    holder = _spawn_lock_holder(self, lock_path, "EX")
                     done = threading.Event()
                     outcome: list[tuple[str, object]] = []
 
@@ -1579,7 +1527,7 @@ os.close(fd)
                         os.close(probe_fd)
 
             # Concurrent LOCK_SH succeeds without blocking while another process holds LOCK_SH
-            sh_holder = self._spawn_lock_holder(lock_path, "SH")
+            sh_holder = _spawn_lock_holder(self, lock_path, "SH")
             try:
                 self.assertEqual(archive.load_run("latest").run_id, run_new)
                 self.assertEqual(archive.list_runs()[0]["run_id"], run_new)
@@ -2037,6 +1985,500 @@ print(json.dumps({{"type": "turn.completed"}}))
             self.assertIn(run_new, out_buf.getvalue())
             self.assertIn(run_old, out_buf.getvalue())
             self.assertIn("skipping malformed index.jsonl", err_buf.getvalue())
+
+
+class ReviewArchiveTests(unittest.TestCase):
+    def test_open_enforces_workspace_hygiene_eagerly_without_creating_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            nested = repo / "skills" / "demo"
+            nested.mkdir(parents=True)
+            self.assertEqual(_git(repo, "init").returncode, 0)
+
+            # Reject cache_dir inside Git repo (direct, root-equal, and via symlink)
+            bad_cache = repo / ".review-cache"
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(nested, bad_cache)
+            self.assertFalse(bad_cache.exists())
+
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(repo, repo)
+
+            symlink_cache = root / "link-into-repo"
+            os.symlink(bad_cache, symlink_cache)
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(nested, symlink_cache)
+            self.assertFalse(bad_cache.exists())
+
+            # Valid outside cache_dir succeeds and performs zero directory creation even on reads
+            good_cache = root / "outside-cache" / "sub"
+            archive = review.ReviewArchive.open(nested, good_cache)
+            self.assertEqual(archive.cwd, Path(os.path.realpath(nested)))
+            self.assertEqual(archive.root, Path(os.path.realpath(good_cache)))
+            self.assertEqual(archive.git_root, Path(os.path.realpath(repo)))
+            self.assertEqual(archive.list_runs(), [])
+            self.assertEqual(archive.load_attestations(), {})
+            self.assertFalse(good_cache.exists())
+            self.assertFalse(good_cache.parent.exists())
+
+            # Reject missing cwd, file cwd, and empty/whitespace cache_dir
+            missing_cwd = root / "missing"
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(missing_cwd, good_cache)
+            file_cwd = root / "file.txt"
+            file_cwd.write_text("x\n", encoding="utf-8")
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(file_cwd, good_cache)
+            for empty_cache in ("", "   "):
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.open(nested, empty_cache)
+
+    def test_open_non_git_allows_xdg_cache_and_rejects_cwd_and_arbitrary_subdirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            xdg = fake_home / ".cache"
+            fake_home.mkdir()
+            xdg.mkdir()
+
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "XDG_CACHE_HOME": str(xdg)}):
+                xdg_cache = xdg / "cross-ai-review"
+                archive = review.ReviewArchive.open(fake_home, xdg_cache)
+                self.assertIsNone(archive.git_root)
+                self.assertEqual(archive.cwd, Path(os.path.realpath(fake_home)))
+                self.assertEqual(archive.root, Path(os.path.realpath(xdg_cache)))
+                self.assertFalse(xdg_cache.exists())
+
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.open(fake_home, fake_home / "bad-cache")
+                self.assertFalse((fake_home / "bad-cache").exists())
+
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.open(fake_home, fake_home)
+
+    def test_open_fails_fast_on_operational_git_root_errors_without_creating_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_cache = root / "outside-cache"
+
+            # 1. Real corrupt .git/config in nested workspace
+            bad_cfg_repo = root / "bad_cfg_repo"
+            bad_cfg_nested = bad_cfg_repo / "nested" / "sub"
+            bad_cfg_nested.mkdir(parents=True)
+            self.assertEqual(_git(bad_cfg_repo, "init").returncode, 0)
+            (bad_cfg_repo / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+            nested_cache = bad_cfg_repo / ".review-cache"
+            for target_cache in (nested_cache, outside_cache):
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.open(bad_cfg_nested, target_cache)
+            self.assertFalse(nested_cache.exists())
+            self.assertFalse(outside_cache.exists())
+
+            # 2. Real broken .git gitdir pointer file in nested workspace
+            broken_gf_repo = root / "broken_gitfile"
+            broken_gf_nested = broken_gf_repo / "nested" / "sub"
+            broken_gf_nested.mkdir(parents=True)
+            (broken_gf_repo / ".git").write_text("gitdir: /nonexistent/path\n", encoding="utf-8")
+            gf_cache = broken_gf_repo / ".review-cache"
+            for target_cache in (gf_cache, outside_cache):
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.open(broken_gf_nested, target_cache)
+            self.assertFalse(gf_cache.exists())
+            self.assertFalse(outside_cache.exists())
+
+            # 3. Real cwd inside .git directory ("must be run in a work tree")
+            normal_repo = root / "normal_repo"
+            normal_repo.mkdir()
+            self.assertEqual(_git(normal_repo, "init").returncode, 0)
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(normal_repo / ".git", outside_cache)
+            self.assertFalse(outside_cache.exists())
+
+            # 4. Unreadable .git and unreadable .git/HEAD (Git 2.25.1 silently falls back if unchecked)
+            if os.geteuid() != 0:
+                perm_repo = root / "perm_repo"
+                perm_nested = perm_repo / "nested" / "sub"
+                perm_nested.mkdir(parents=True)
+                self.assertEqual(_git(perm_repo, "init").returncode, 0)
+                perm_cache = perm_repo / ".review-cache"
+
+                dot_git = perm_repo / ".git"
+                os.chmod(dot_git, 0o000)
+                try:
+                    for target_cache in (perm_cache, outside_cache):
+                        with self.assertRaises(review.ReviewError):
+                            review.ReviewArchive.open(perm_nested, target_cache)
+                    self.assertFalse(perm_cache.exists())
+                    self.assertFalse(outside_cache.exists())
+                finally:
+                    os.chmod(dot_git, 0o700)
+
+                head_file = dot_git / "HEAD"
+                os.chmod(head_file, 0o000)
+                try:
+                    for target_cache in (perm_cache, outside_cache):
+                        with self.assertRaises(review.ReviewError):
+                            review.ReviewArchive.open(perm_nested, target_cache)
+                    self.assertFalse(perm_cache.exists())
+                    self.assertFalse(outside_cache.exists())
+                finally:
+                    os.chmod(head_file, 0o600)
+
+            # 5. Fake git CLI covering dubious ownership, non-128 exit, empty stdout, missing git, and mount boundary
+            plain_work = root / "plain_work"
+            plain_work.mkdir()
+            fake_bin = root / "fake_git_bin"
+            fake_bin.mkdir()
+
+            for label, script_body in (
+                (
+                    "dubious_ownership",
+                    "#!/bin/sh\necho 'fatal: detected dubious ownership in repository at /tmp/repo' >&2\nexit 128\n",
+                ),
+                (
+                    "non_128_error",
+                    "#!/bin/sh\necho 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 1\n",
+                ),
+                (
+                    "empty_stdout",
+                    "#!/bin/sh\nexit 0\n",
+                ),
+            ):
+                with self.subTest(fake_git=label):
+                    git_shim = fake_bin / "git"
+                    git_shim.write_text(script_body, encoding="utf-8")
+                    os.chmod(git_shim, 0o755)
+                    with mock.patch.dict(os.environ, {"PATH": str(fake_bin)}):
+                        with self.assertRaises(review.ReviewError) as ctx:
+                            review.ReviewArchive.open(plain_work, outside_cache)
+                        self.assertNotIn("No such file or directory", str(ctx.exception))
+                    self.assertFalse(outside_cache.exists())
+
+            empty_bin = root / "empty_bin"
+            empty_bin.mkdir()
+            with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.open(plain_work, outside_cache)
+            self.assertFalse(outside_cache.exists())
+
+            # Mount boundary stderr is still classified as genuine non-Git
+            git_shim = fake_bin / "git"
+            git_shim.write_text(
+                "#!/bin/sh\n"
+                "echo 'fatal: not a git repository (or any parent up to mount point /mnt)' >&2\n"
+                "echo 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2\n"
+                "exit 128\n",
+                encoding="utf-8",
+            )
+            os.chmod(git_shim, 0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(fake_bin)}):
+                archive = review.ReviewArchive.open(plain_work, outside_cache)
+                self.assertIsNone(archive.git_root)
+                self.assertFalse(outside_cache.exists())
+
+    def test_record_attestation_creates_and_tightens_layout_without_modifying_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ancestor = root / "ancestor"
+            ancestor.mkdir(mode=0o755)
+            os.chmod(ancestor, 0o755)
+            cache = ancestor / "nested" / "cache"
+            cache.mkdir(parents=True, mode=0o755)
+            os.chmod(ancestor / "nested", 0o755)
+            os.chmod(cache, 0o755)
+
+            lock_file = cache / ".lock"
+            lock_file.write_text("", encoding="utf-8")
+            os.chmod(lock_file, 0o644)
+            attest_file = cache / "verified_backends.json"
+            attest_file.write_text("{corrupt json", encoding="utf-8")
+            os.chmod(attest_file, 0o644)
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                review.ReviewArchive.record_attestation(
+                    cache,
+                    "codex",
+                    "codex-cli 0.179.0",
+                    Path("/opt/bin/codex"),
+                    {"readonly_enforced": True},
+                )
+            self.assertIn("malformed verified_backends.json", err_buf.getvalue())
+
+            # Ancestors stay 0o755 while root, runs/, locks/ are 0o700 and .lock/attestation are 0o600
+            self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((ancestor / "nested").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((cache / "runs").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((cache / "locks").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(attest_file.stat().st_mode), 0o600)
+
+            # Second backend merges cleanly without losing the first
+            review.ReviewArchive.record_attestation(
+                cache,
+                "claude",
+                "2.1.335",
+                "/opt/bin/claude",
+                {"isolated_verified": True},
+            )
+            loaded = review.ReviewArchive.open_readonly(cache).load_attestations()
+            self.assertEqual(set(loaded), {"codex", "claude"})
+            self.assertEqual(loaded["codex"]["cli_version"], "codex-cli 0.179.0")
+            self.assertEqual(loaded["codex"]["binary_path"], "/opt/bin/codex")
+            self.assertTrue(loaded["codex"]["smoke_passed"])
+            self.assertTrue(loaded["codex"]["verified_at"])
+            self.assertEqual(loaded["codex"]["checks"], {"readonly_enforced": True})
+            self.assertEqual(loaded["claude"]["cli_version"], "2.1.335")
+
+            # Non-object verified_backends.json is recovered and replaced cleanly
+            attest_file.write_text('["not", "an", "object"]\n', encoding="utf-8")
+            review.ReviewArchive.record_attestation(cache, "agy", "1.6.3", "/opt/bin/agy", {"ok": True})
+            loaded_after_reset = review.ReviewArchive.open_readonly(cache).load_attestations()
+            self.assertEqual(set(loaded_after_reset), {"agy"})
+
+            # Validation errors reject invalid inputs before creating a fresh cache
+            bad_cache = root / "bad_arg_cache"
+            for bad_args in (
+                (bad_cache, "unknown", "1.0", "/bin/x", {}),
+                (bad_cache, "codex", "", "/bin/x", {}),
+                (bad_cache, "codex", "   ", "/bin/x", {}),
+                ("", "codex", "1.0", "/bin/x", {}),
+                (bad_cache, "codex", "1.0", "/bin/x", ["not-a-mapping"]),
+            ):
+                with self.assertRaises(review.ReviewError):
+                    review.ReviewArchive.record_attestation(*bad_args)  # type: ignore[arg-type]
+            self.assertFalse(bad_cache.exists())
+
+    def test_record_attestation_rejects_symlinks_and_non_regular_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside_dir = root / "outside_dir"
+            outside_dir.mkdir(mode=0o755)
+            os.chmod(outside_dir, 0o755)
+            outside_file = root / "outside_file"
+            outside_file.write_text("KEEP", encoding="utf-8")
+            os.chmod(outside_file, 0o644)
+
+            # 1. Symlinks and regular files at runs/ and locks/
+            for subdir_name in ("runs", "locks"):
+                for kind in ("symlink_real", "symlink_dangling", "regular_file"):
+                    with self.subTest(subdir=subdir_name, kind=kind):
+                        cache = root / f"cache_{subdir_name}_{kind}"
+                        cache.mkdir()
+                        target_entry = cache / subdir_name
+                        if kind == "symlink_real":
+                            os.symlink(outside_dir, target_entry)
+                        elif kind == "symlink_dangling":
+                            os.symlink(root / "missing_dir", target_entry)
+                        else:
+                            target_entry.write_text("not a dir", encoding="utf-8")
+
+                        with self.assertRaises(review.ReviewError):
+                            review.ReviewArchive.record_attestation(cache, "codex", "1.0", "/bin/codex", {})
+                        self.assertEqual(stat.S_IMODE(outside_dir.stat().st_mode), 0o755)
+                        self.assertFalse((cache / "verified_backends.json").exists())
+
+            # 2. Unexpected types at .lock and verified_backends.json
+            for fname in (".lock", "verified_backends.json"):
+                for kind in ("symlink_real", "symlink_dangling", "dir", "fifo"):
+                    with self.subTest(entry=fname, kind=kind):
+                        cache = root / f"cache_{fname}_{kind}"
+                        cache.mkdir()
+                        entry_path = cache / fname
+                        if kind == "symlink_real":
+                            os.symlink(outside_file, entry_path)
+                        elif kind == "symlink_dangling":
+                            os.symlink(root / "missing_file", entry_path)
+                        elif kind == "dir":
+                            entry_path.mkdir()
+                        else:
+                            os.mkfifo(entry_path)
+
+                        with self.assertRaises(review.ReviewError):
+                            review.ReviewArchive.record_attestation(cache, "codex", "1.0", "/bin/codex", {})
+                        self.assertEqual(outside_file.read_text(encoding="utf-8"), "KEEP")
+                        self.assertEqual(stat.S_IMODE(outside_file.stat().st_mode), 0o644)
+
+            # 3. Archive root itself is a regular file
+            file_root = root / "file_root"
+            file_root.write_text("x", encoding="utf-8")
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.record_attestation(file_root, "codex", "1.0", "/bin/codex", {})
+
+    def test_record_attestation_serializes_with_single_exclusive_flock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            cache.mkdir(mode=0o700)
+            lock_path = cache / ".lock"
+
+            # 1. Held LOCK_EX blocks record_attestation until released (proves single .lock ownership)
+            holder = _spawn_lock_holder(self, lock_path, "EX", allow_create=True)
+            done = threading.Event()
+            outcome: list[tuple[str, object]] = []
+
+            def _writer() -> None:
+                try:
+                    review.ReviewArchive.record_attestation(cache, "codex", "0.179.0", "/bin/codex", {"ok": True})
+                    outcome.append(("ok", None))
+                except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                    outcome.append(("err", exc))
+                finally:
+                    done.set()
+
+            worker = threading.Thread(target=_writer, daemon=True)
+            try:
+                worker.start()
+                self.assertFalse(done.wait(timeout=0.15), "record_attestation proceeded while LOCK_EX was held")
+                assert holder.stdin is not None
+                holder.stdin.write("RELEASE\n")
+                holder.stdin.flush()
+                holder.stdin.close()
+                self.assertEqual(holder.wait(timeout=5), 0)
+                self.assertTrue(done.wait(timeout=5), "record_attestation did not finish after LOCK_EX release")
+                worker.join(timeout=5)
+            finally:
+                if holder.poll() is None:
+                    holder.kill()
+                    holder.wait(timeout=5)
+                for stream in (holder.stdin, holder.stdout, holder.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
+
+            self.assertEqual(outcome, [("ok", None)])
+
+            # Confirm exclusive lock was released cleanly
+            probe_fd = os.open(lock_path, os.O_RDONLY)
+            try:
+                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(probe_fd)
+
+            # 2. Concurrent child + parent record_attestation calls via readiness pipe merge cleanly
+            child = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    f"""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cross_ai_review", {str(REVIEW_PY)!r})
+mod = importlib.util.module_from_spec(spec)
+sys.modules["cross_ai_review"] = mod
+spec.loader.exec_module(mod)
+print("READY", flush=True)
+sys.stdin.readline()
+mod.ReviewArchive.record_attestation({str(cache)!r}, "claude", "2.1.335", "/bin/claude", {{"ok": True}})
+""",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert child.stdout is not None and child.stdin is not None
+                ready = child.stdout.readline().strip()
+                if ready != "READY":
+                    child.kill()
+                    _, err = child.communicate(timeout=5)
+                    self.fail(f"Child writer failed to start (ready={ready!r}): {err}")
+                child.stdin.write("GO\n")
+                child.stdin.flush()
+                child.stdin.close()
+                review.ReviewArchive.record_attestation(cache, "agy", "1.6.3", "/bin/agy", {"ok": True})
+                rc = child.wait(timeout=5)
+                stderr_out = child.stderr.read() if child.stderr is not None else ""
+                self.assertEqual(rc, 0, stderr_out)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
+
+            loaded = review.ReviewArchive.open_readonly(cache).load_attestations()
+            self.assertEqual(set(loaded), {"codex", "claude", "agy"})
+
+    def test_cli_lazy_write_init_and_nested_git_fail_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _create_mock_bin(
+                bin_dir,
+                "codex",
+                f"""
+import json, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0"); sys.exit(0)
+_ = sys.stdin.read()
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
+print(json.dumps({{"type": "thread.started", "thread_id": "cli-t1"}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+            )
+
+            # 1. Nested-workspace operational Git failure creates zero archive dirs across CLI modes
+            repo = root / "corrupt_repo"
+            nested = repo / "nested" / "sub"
+            nested.mkdir(parents=True)
+            self.assertEqual(_git(repo, "init").returncode, 0)
+            (repo / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+            nested_cache = repo / ".review-cache"
+
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+                with mock.patch("sys.stdin", io.StringIO("Plan")):
+                    with self.assertRaises(review.ReviewError):
+                        review.main(["--host", "agy", "--reviewer", "codex", "--cwd", str(nested), "--cache-dir", str(nested_cache)])
+                with self.assertRaises(review.ReviewError):
+                    review.main(["--prune", "--cwd", str(nested), "--cache-dir", str(nested_cache)])
+            self.assertFalse(nested_cache.exists())
+
+            # 2. Negative --keep-days fails before creating any archive directory
+            work = root / "work"
+            work.mkdir()
+            neg_cache = root / "neg_cache"
+            with self.assertRaises(review.ReviewError):
+                review.main(["--prune", "--keep-days", "-1", "--cwd", str(work), "--cache-dir", str(neg_cache)])
+            self.assertFalse(neg_cache.exists())
+
+            # 3. Successful write run tightens root, runs/, and locks/ to 0o700 without modifying 0o755 ancestors
+            ancestor = root / "ancestor"
+            ancestor.mkdir(mode=0o755)
+            os.chmod(ancestor, 0o755)
+            cli_cache = ancestor / "cache"
+            cli_cache.mkdir(mode=0o755)
+            os.chmod(cli_cache, 0o755)
+
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+                with mock.patch("sys.stdin", io.StringIO("CLI plan")):
+                    rc = review.main(["--host", "agy", "--reviewer", "codex", "--cwd", str(work), "--cache-dir", str(cli_cache)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(cli_cache.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((cli_cache / "runs").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((cli_cache / "locks").stat().st_mode), 0o700)
+
+            # 4. CLI rejects unexpected symlink at runs/ or locks/ during write init
+            outside_dir = root / "outside_dir"
+            outside_dir.mkdir()
+            for subdir in ("runs", "locks"):
+                with self.subTest(symlink_subdir=subdir):
+                    sym_cache = root / f"sym_cache_{subdir}"
+                    sym_cache.mkdir()
+                    os.symlink(outside_dir, sym_cache / subdir)
+                    with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+                        with mock.patch("sys.stdin", io.StringIO("CLI plan")):
+                            with self.assertRaises(review.ReviewError) as ctx:
+                                review.main(
+                                    ["--host", "agy", "--reviewer", "codex", "--cwd", str(work), "--cache-dir", str(sym_cache)]
+                                )
+                            self.assertIn("symlink", str(ctx.exception).lower())
 
 
 if __name__ == "__main__":
