@@ -1209,6 +1209,14 @@ def _signal_handler(signum: int, frame: Any) -> None:
         _terminate_pgid(pgid, grace_sec=2.0)
 
 
+@dataclass(frozen=True)
+class _ReviewerExecutionOutput:
+    """Internal result pairing one Reviewer metadata record with its optional response body."""
+
+    record: dict[str, Any]
+    response_text: str | None = None
+
+
 def run_single_reviewer(
     *,
     reviewer: str,
@@ -1229,13 +1237,41 @@ def run_single_reviewer(
     is_resume: bool,
     cli_version: str,
     smoke_attested: bool,
-) -> tuple[dict[str, Any], str | None]:
+) -> _ReviewerExecutionOutput:
     """Execute one backend CLI safely with independent stdin/stdout/stderr files and pgid cleanup."""
     raw_ext = "jsonl" if reviewer == "codex" else "json"
     raw_path = run_dir / f"raw-{reviewer}.{raw_ext}"
     stderr_path = run_dir / f"stderr-{reviewer}.log"
     out_msg_path = run_dir / f"last-{reviewer}.md"
     response_path = run_dir / f"response-{reviewer}.md"
+
+    def _failure_outcome(err_msg: str, exit_code: int, *, duration_sec: float) -> _ReviewerExecutionOutput:
+        return _ReviewerExecutionOutput(
+            record={
+                "name": reviewer,
+                "status": "error",
+                "execution_ok": False,
+                "review_valid": "invalid",
+                "repo_verification": "unverified",
+                "resumable": False,
+                "validity_warnings": [err_msg],
+                "requested_model": model,
+                "actual_model": None,
+                "profile": profile,
+                "effort": effort,
+                "isolated": isolated if reviewer == "claude" else None,
+                "cli_version": cli_version,
+                "smoke_attested": smoke_attested,
+                "session_id": None,
+                "duration_sec": duration_sec,
+                "exit_code": exit_code,
+                "response_file": None,
+                "raw_file": raw_path.name,
+                "stderr_file": stderr_path.name,
+                "error": err_msg,
+            },
+            response_text=None,
+        )
 
     cmd = adapter.build_command(
         bin_path=bin_path,
@@ -1313,32 +1349,7 @@ def run_single_reviewer(
             time.sleep(0.2)
     except OSError as exc:
         duration = round(time.monotonic() - started, 2)
-        return (
-            {
-                "name": reviewer,
-                "status": "error",
-                "execution_ok": False,
-                "review_valid": "invalid",
-                "repo_verification": "unverified",
-                "resumable": False,
-                "validity_warnings": [f"Failed to spawn {reviewer}: {exc}"],
-                "requested_model": model,
-                "actual_model": None,
-                "profile": profile,
-                "effort": effort,
-                "isolated": isolated if reviewer == "claude" else None,
-                "cli_version": cli_version,
-                "smoke_attested": smoke_attested,
-                "session_id": None,
-                "duration_sec": duration,
-                "exit_code": 1,
-                "response_file": None,
-                "raw_file": raw_path.name,
-                "stderr_file": stderr_path.name,
-                "error": f"Failed to spawn {reviewer}: {exc}",
-            },
-            None,
-        )
+        return _failure_outcome(f"Failed to spawn {reviewer}: {exc}", 1, duration_sec=duration)
     finally:
         if pgid is not None:
             with _ACTIVE_PGIDS_LOCK:
@@ -1354,60 +1365,10 @@ def run_single_reviewer(
     _stderr_log(f"{reviewer} finished in {duration}s (rc={rc}).")
 
     if timed_out:
-        return (
-            {
-                "name": reviewer,
-                "status": "error",
-                "execution_ok": False,
-                "review_valid": "invalid",
-                "repo_verification": "unverified",
-                "resumable": False,
-                "validity_warnings": [f"{reviewer} timed out after {timeout}s"],
-                "requested_model": model,
-                "actual_model": None,
-                "profile": profile,
-                "effort": effort,
-                "isolated": isolated if reviewer == "claude" else None,
-                "cli_version": cli_version,
-                "smoke_attested": smoke_attested,
-                "session_id": None,
-                "duration_sec": duration,
-                "exit_code": rc,
-                "response_file": None,
-                "raw_file": raw_path.name,
-                "stderr_file": stderr_path.name,
-                "error": f"{reviewer} timed out after {timeout}s",
-            },
-            None,
-        )
+        return _failure_outcome(f"{reviewer} timed out after {timeout}s", rc, duration_sec=duration)
 
     if _INTERRUPTED.is_set():
-        return (
-            {
-                "name": reviewer,
-                "status": "error",
-                "execution_ok": False,
-                "review_valid": "invalid",
-                "repo_verification": "unverified",
-                "resumable": False,
-                "validity_warnings": ["Interrupted by parent signal"],
-                "requested_model": model,
-                "actual_model": None,
-                "profile": profile,
-                "effort": effort,
-                "isolated": isolated if reviewer == "claude" else None,
-                "cli_version": cli_version,
-                "smoke_attested": smoke_attested,
-                "session_id": None,
-                "duration_sec": duration,
-                "exit_code": rc,
-                "response_file": None,
-                "raw_file": raw_path.name,
-                "stderr_file": stderr_path.name,
-                "error": "Interrupted by parent signal",
-            },
-            None,
-        )
+        return _failure_outcome("Interrupted by parent signal", rc, duration_sec=duration)
 
     parsed = adapter.parse_output(
         rc=rc,
@@ -1424,8 +1385,8 @@ def run_single_reviewer(
         write_private_text(response_path, materialized_response)
         saved_resp_name = response_path.name
 
-    return (
-        {
+    return _ReviewerExecutionOutput(
+        record={
             "name": reviewer,
             "status": verdict["status"],
             "execution_ok": verdict["execution_ok"],
@@ -1448,7 +1409,7 @@ def run_single_reviewer(
             "stderr_file": stderr_path.name,
             "error": parsed.error_detail if verdict["status"] == "error" else None,
         },
-        materialized_response,
+        response_text=materialized_response,
     )
 
 
@@ -1540,8 +1501,6 @@ def _open_regular_readonly_nofollow(
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
-        if exc.errno == errno.EISDIR:
-            raise ReviewError(f"Expected regular file at {description}, found directory: {name}") from exc
         raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
 
     try:
@@ -1555,7 +1514,7 @@ def _open_regular_readonly_nofollow(
     return fd
 
 
-def _read_fd_text(fd: int, *, description: str, errors: str = "strict") -> str:
+def _read_fd_text(fd: int, *, errors: str = "strict") -> str:
     try:
         fh = os.fdopen(fd, "r", encoding="utf-8", errors=errors)
     except Exception:
@@ -1582,9 +1541,37 @@ def _read_text_nofollow(
     if fd is None:
         return None
     try:
-        return _read_fd_text(fd, description=description, errors=errors)
+        return _read_fd_text(fd, errors=errors)
     except (OSError, UnicodeDecodeError) as exc:
         raise ReviewError(f"Failed to read {description}: {exc}") from exc
+
+
+def _parse_index_jsonl(raw: str) -> list[dict[str, Any]]:
+    """Parse derived index.jsonl lines strictly on LF boundaries, skipping malformed lines."""
+    entries: list[dict[str, Any]] = []
+    # Split strictly on '\n' so unescaped U+2028/U+2029/U+0085 inside JSON strings stay intact.
+    for idx, line in enumerate(raw.split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
+            continue
+        if not isinstance(obj, dict):
+            _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
+            continue
+        run_id_val = obj.get("run_id")
+        reviewers_val = obj.get("reviewers")
+        reviewers_valid = ("reviewers" not in obj) or (
+            isinstance(reviewers_val, list) and all(isinstance(r, dict) for r in reviewers_val)
+        )
+        if not isinstance(run_id_val, str) or not run_id_val.strip() or not reviewers_valid:
+            _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
+            continue
+        entries.append(obj)
+    return entries
 
 
 @dataclass(frozen=True)
@@ -1690,29 +1677,7 @@ class ReadOnlyArchive:
             os.close(root_fd)
         if raw is None:
             return []
-        entries: list[dict[str, Any]] = []
-        for idx, line in enumerate(raw.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
-                continue
-            if not isinstance(obj, dict):
-                _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
-                continue
-            run_id_val = obj.get("run_id")
-            reviewers_val = obj.get("reviewers")
-            reviewers_valid = ("reviewers" not in obj) or (
-                isinstance(reviewers_val, list) and all(isinstance(r, dict) for r in reviewers_val)
-            )
-            if not isinstance(run_id_val, str) or not run_id_val.strip() or not reviewers_valid:
-                _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
-                continue
-            entries.append(obj)
-        ordered = list(reversed(entries))
+        ordered = list(reversed(_parse_index_jsonl(raw)))
         if limit is not None:
             return ordered[: max(0, limit)]
         return ordered
@@ -1733,7 +1698,7 @@ class ReadOnlyArchive:
                 if fd is None:
                     return {}
                 try:
-                    raw = _read_fd_text(fd, description="archive verified_backends.json")
+                    raw = _read_fd_text(fd)
                     data = json.loads(raw)
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     _stderr_log("warning: ignoring malformed verified_backends.json")
@@ -1849,10 +1814,7 @@ class ReviewArchive(ReadOnlyArchive):
 
 def resolve_run_ref(cache_dir: Path, run_ref: str) -> Path:
     """Resolve `latest` or `<run_id>` to an existing archived run directory."""
-    if ":" in run_ref and run_ref.split(":", 1)[0] in VALID_BACKENDS:
-        raise ReviewError(
-            "Direct <reviewer>:<session_id> resume is disabled to enforce cwd/profile verification. Use --resume latest or --resume <run_id>."
-        )
+    _reject_raw_session_ref(run_ref)
     if run_ref == "latest":
         latest_link = cache_dir / "latest"
         if not latest_link.is_symlink() and not latest_link.exists():
@@ -1884,18 +1846,7 @@ def read_index_entries(cache_dir: Path) -> list[dict[str, Any]]:
     index_path = cache_dir / "index.jsonl"
     if not index_path.is_file():
         return []
-    entries: list[dict[str, Any]] = []
-    for idx, line in enumerate(index_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, dict):
-                entries.append(obj)
-        except json.JSONDecodeError:
-            _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
-    return entries
+    return _parse_index_jsonl(index_path.read_text(encoding="utf-8", errors="replace"))
 
 
 def update_index_and_latest(cache_dir: Path, meta: dict[str, Any], update_latest: bool) -> None:
@@ -2068,9 +2019,13 @@ def format_markdown_report(run: ArchivedRun) -> str:
     """Format Markdown report strictly from materialized ArchivedRun metadata and responses."""
     meta = run.meta
     lines = [
-        f"# Cross-AI Review Report (`{meta['run_id']}`)",
+        f"# Cross-AI Review Report (`{meta.get('run_id', run.run_id)}`)",
         "",
-        f"- **Host**: `{meta['host']}` | **Mode**: `{meta['mode']}` | **CWD**: `{meta['cwd']}`",
+        (
+            f"- **Host**: `{meta.get('host', '?')}` | "
+            f"**Mode**: `{meta.get('mode', '?')}` | "
+            f"**CWD**: `{meta.get('cwd', '?')}`"
+        ),
     ]
     if meta.get("parent_run_id"):
         lines.append(f"- **Parent Run**: `{meta['parent_run_id']}`")
@@ -2078,10 +2033,13 @@ def format_markdown_report(run: ArchivedRun) -> str:
     lines.append("")
 
     for rev in meta.get("reviewers", []):
-        lines.append(f"## Reviewer: `{rev['name']}` (`{rev['status']}`)")
+        rev_name = rev.get("name", "?")
+        lines.append(f"## Reviewer: `{rev_name}` (`{rev.get('status', '?')}`)")
         lines.append(
-            f"- `execution_ok`: `{rev['execution_ok']}` | `review_valid`: `{rev['review_valid']}` | "
-            f"`repo_verification`: `{rev['repo_verification']}` | `resumable`: `{rev['resumable']}`"
+            f"- `execution_ok`: `{rev.get('execution_ok', '?')}` | "
+            f"`review_valid`: `{rev.get('review_valid', '?')}` | "
+            f"`repo_verification`: `{rev.get('repo_verification', '?')}` | "
+            f"`resumable`: `{rev.get('resumable', '?')}`"
         )
         lines.append(
             f"- `session_id`: `{rev.get('session_id')}` | `cli_version`: `{rev.get('cli_version')}` | "
@@ -2096,7 +2054,7 @@ def format_markdown_report(run: ArchivedRun) -> str:
                 lines.append(f"- **Warning**: {w}")
         if rev.get("error"):
             lines.append(f"- **Error**: {rev['error']}")
-        resp_text = run.responses.get(rev["name"])
+        resp_text = run.responses.get(rev_name) if isinstance(rev_name, str) else None
         if resp_text is not None:
             lines.extend(["", resp_text.strip()])
         lines.append("")
@@ -2440,7 +2398,7 @@ def main(argv: list[str] | None = None) -> int:
             else {}
         )
 
-        def _invoke(rname: str) -> tuple[dict[str, Any], str | None]:
+        def _invoke(rname: str) -> _ReviewerExecutionOutput:
             spec = resolved_specs[rname]
             return run_single_reviewer(
                 reviewer=rname,
@@ -2466,9 +2424,11 @@ def main(argv: list[str] | None = None) -> int:
         with ThreadPoolExecutor(max_workers=len(selected_reviewers)) as pool:
             execution_results = list(pool.map(_invoke, selected_reviewers))
 
-        reviewer_results = [item for item, _ in execution_results]
+        reviewer_results = [out.record for out in execution_results]
         materialized_responses = {
-            item["name"]: text for item, text in execution_results if text is not None
+            out.record["name"]: out.response_text
+            for out in execution_results
+            if out.response_text is not None
         }
 
         meta: dict[str, Any] = {

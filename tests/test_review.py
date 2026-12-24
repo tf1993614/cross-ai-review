@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 import unittest
 from unittest import mock
 
@@ -1622,6 +1622,19 @@ os.close(fd)
                         with self.assertRaises(review.ReviewError):
                             fn()
 
+    def _assert_symlink_rejected(
+        self,
+        cache_dir: Path,
+        rel_target: Path,
+        outside_path: Path,
+        action: Callable[[Any], object],
+    ) -> None:
+        shutil.move(str(cache_dir / rel_target), str(outside_path))
+        os.symlink(outside_path, cache_dir / rel_target)
+        with self.assertRaises(review.ReviewError) as ctx:
+            action(review.ReviewArchive.open_readonly(cache_dir))
+        self.assertIn("symlink", str(ctx.exception).lower())
+
     def test_containment_rejects_symlinks_and_non_regular_entries(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1632,55 +1645,33 @@ os.close(fd)
             secret = root / "secret.txt"
             secret.write_text("SECRET\n", encoding="utf-8")
 
-            # 1. Symlink runs/
-            cache_runs_sym = root / "cache_runs_sym"
-            _, run_new = _create_sentinel_archive(cache_runs_sym, work)
-            shutil.move(str(cache_runs_sym / "runs"), str(outside / "runs"))
-            os.symlink(outside / "runs", cache_runs_sym / "runs")
-            with self.assertRaises(review.ReviewError) as ctx:
-                review.ReviewArchive.open_readonly(cache_runs_sym).load_run(run_new)
-            self.assertIn("symlink", str(ctx.exception).lower())
+            # 1-4. Symlinks at runs/, runs/<run_id>, meta.json, index.jsonl, verified_backends.json
+            symlink_cases: tuple[tuple[str, str, Callable[[str], Path], Callable[[str], Callable[[Any], object]]], ...] = (
+                ("runs_dir", "runs", lambda _: Path("runs"), lambda r: (lambda a: a.load_run(r))),
+                ("run_dir", "run_dir", lambda r: Path("runs") / r, lambda r: (lambda a: a.load_run(r))),
+                ("meta_json", "meta.json", lambda r: Path("runs") / r / "meta.json", lambda r: (lambda a: a.load_run(r))),
+                ("index_jsonl", "index.jsonl", lambda _: Path("index.jsonl"), lambda _: (lambda a: a.list_runs())),
+                ("verified_json", "verified.json", lambda _: Path("verified_backends.json"), lambda _: (lambda a: a.load_attestations())),
+            )
+            for label, outside_name, rel_builder, action_builder in symlink_cases:
+                with self.subTest(symlink_case=label):
+                    cache_sym = root / f"cache_{label}"
+                    _, r_id = _create_sentinel_archive(cache_sym, work)
+                    self._assert_symlink_rejected(
+                        cache_sym,
+                        rel_builder(r_id),
+                        outside / f"{label}_{outside_name}",
+                        action_builder(r_id),
+                    )
 
-            # 2. Regular file at runs/
+            # Regular file at runs/
             cache_runs_file = root / "cache_runs_file"
             cache_runs_file.mkdir()
             (cache_runs_file / "runs").write_text("not a dir", encoding="utf-8")
             with self.assertRaises(review.ReviewError):
-                review.ReviewArchive.open_readonly(cache_runs_file).load_run(run_new)
+                review.ReviewArchive.open_readonly(cache_runs_file).load_run("20260102-120000-222222")
 
-            # 3. Symlink runs/<run_id>
-            cache_run_sym = root / "cache_run_sym"
-            _, run_new = _create_sentinel_archive(cache_run_sym, work)
-            shutil.move(str(cache_run_sym / "runs" / run_new), str(outside / run_new))
-            os.symlink(outside / run_new, cache_run_sym / "runs" / run_new)
-            with self.assertRaises(review.ReviewError) as ctx:
-                review.ReviewArchive.open_readonly(cache_run_sym).load_run(run_new)
-            self.assertIn("symlink", str(ctx.exception).lower())
-
-            # 4. Symlink meta.json
-            cache_meta_sym = root / "cache_meta_sym"
-            _, run_new = _create_sentinel_archive(cache_meta_sym, work)
-            shutil.move(str(cache_meta_sym / "runs" / run_new / "meta.json"), str(outside / "meta.json"))
-            os.symlink(outside / "meta.json", cache_meta_sym / "runs" / run_new / "meta.json")
-            with self.assertRaises(review.ReviewError) as ctx:
-                review.ReviewArchive.open_readonly(cache_meta_sym).load_run(run_new)
-            self.assertIn("symlink", str(ctx.exception).lower())
-
-            # 5. Symlink index.jsonl and verified_backends.json
-            cache_top_sym = root / "cache_top_sym"
-            _create_sentinel_archive(cache_top_sym, work)
-            shutil.move(str(cache_top_sym / "index.jsonl"), str(outside / "index.jsonl"))
-            os.symlink(outside / "index.jsonl", cache_top_sym / "index.jsonl")
-            shutil.move(str(cache_top_sym / "verified_backends.json"), str(outside / "verified.json"))
-            os.symlink(outside / "verified.json", cache_top_sym / "verified_backends.json")
-            with self.assertRaises(review.ReviewError) as ctx:
-                review.ReviewArchive.open_readonly(cache_top_sym).list_runs()
-            self.assertIn("symlink", str(ctx.exception).lower())
-            with self.assertRaises(review.ReviewError) as ctx:
-                review.ReviewArchive.open_readonly(cache_top_sym).load_attestations()
-            self.assertIn("symlink", str(ctx.exception).lower())
-
-            # 6. response_file as external symlink, sibling symlink, dangling symlink, dir, or FIFO
+            # 5. response_file as external symlink, sibling symlink, dangling symlink, dir, or FIFO
             for kind in ("ext_symlink", "sibling_symlink", "dangling_symlink", "dir", "fifo"):
                 with self.subTest(response_kind=kind):
                     cache_resp = root / f"cache_resp_{kind}"
@@ -1803,10 +1794,12 @@ os.close(fd)
 
             index_path = cache / "index.jsonl"
             valid_lines = index_path.read_text(encoding="utf-8").splitlines()
+            ls_entry = {"run_id": run_old, "cwd": f"{work}\u2028subdir"}
             index_path.write_text(
                 "\n".join(
                     [
                         valid_lines[0],
+                        json.dumps(ls_entry, ensure_ascii=False),
                         "{broken json",
                         json.dumps([1, 2, 3]),
                         json.dumps({"cwd": str(work)}),
@@ -1824,7 +1817,8 @@ os.close(fd)
             with contextlib.redirect_stderr(err_buf):
                 entries = archive.list_runs()
 
-            self.assertEqual([e["run_id"] for e in entries], [run_new, run_old])
+            self.assertEqual([e["run_id"] for e in entries], [run_new, run_old, run_old])
+            self.assertEqual(entries[1]["cwd"], f"{work}\u2028subdir")
             self.assertIn("skipping malformed index.jsonl", err_buf.getvalue())
 
             # Materialized responses survive deletion of the archive directory
@@ -1974,35 +1968,50 @@ print(json.dumps({{"type": "turn.completed"}}))
             run_old, run_new = _create_sentinel_archive(inside_cache, repo, with_lock=False)
             before = _snapshot_archive_state(inside_cache)
 
-            for argv in (
-                ["--list", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)],
-                ["--list", "--json", "--cwd", str(repo), "--cache-dir", str(inside_cache)],
-                ["--show", "latest", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)],
-                ["--show", "latest", "--json", "--cwd", str(repo), "--cache-dir", str(inside_cache)],
-                ["--show", run_old, "--json", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)],
-            ):
-                out_buf = io.StringIO()
-                with mock.patch("sys.stdout", out_buf):
-                    rc = review.main(argv)
+            def _run_cli_stdout(*cli_args: str) -> str:
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = review.main(list(cli_args))
                 self.assertEqual(rc, 0)
-                if "--list" in argv and "--json" in argv:
-                    listed = json.loads(out_buf.getvalue())
-                    self.assertEqual([item["run_id"] for item in listed], [run_new, run_old])
-                elif "--list" in argv:
-                    self.assertIn(run_new, out_buf.getvalue())
-                    self.assertIn(run_old, out_buf.getvalue())
-                elif "--show" in argv and "--json" in argv:
-                    shown = json.loads(out_buf.getvalue())
-                    expected_resp = VALID_FIVE_SECTION_REVIEW if "latest" in argv else "Old review body\n"
-                    self.assertEqual(shown["responses"], {"codex": expected_resp})
-                else:
-                    self.assertIn("APPROVE_WITH_COMMENTS", out_buf.getvalue())
+                return buf.getvalue()
+
+            list_text = _run_cli_stdout("--list", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache))
+            self.assertIn(run_new, list_text)
+            self.assertIn(run_old, list_text)
+
+            listed = json.loads(_run_cli_stdout("--list", "--json", "--cwd", str(repo), "--cache-dir", str(inside_cache)))
+            self.assertEqual([item["run_id"] for item in listed], [run_new, run_old])
+
+            show_md = _run_cli_stdout("--show", "latest", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache))
+            self.assertIn("APPROVE_WITH_COMMENTS", show_md)
+
+            show_latest = json.loads(
+                _run_cli_stdout("--show", "latest", "--json", "--cwd", str(repo), "--cache-dir", str(inside_cache))
+            )
+            self.assertEqual(show_latest["responses"], {"codex": VALID_FIVE_SECTION_REVIEW})
+
+            show_old = json.loads(
+                _run_cli_stdout("--show", run_old, "--json", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache))
+            )
+            self.assertEqual(show_old["responses"], {"codex": "Old review body\n"})
 
             self.assertFalse((inside_cache / ".lock").exists())
             self.assertFalse((inside_cache / "locks").exists())
             self.assertEqual(_snapshot_archive_state(inside_cache), before)
 
-            # 3. Malformed and partial index.jsonl entries emit warnings without failing --list
+            # 3. Minimal/partial meta.json renders cleanly in --show Markdown mode without KeyError
+            partial_id = "20260103-000000-333333"
+            partial_dir = inside_cache / "runs" / partial_id
+            partial_dir.mkdir()
+            (partial_dir / "meta.json").write_text(
+                json.dumps({"run_id": partial_id, "reviewers": [{"name": "codex"}]}),
+                encoding="utf-8",
+            )
+            partial_md = _run_cli_stdout("--show", partial_id, "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache))
+            self.assertIn(f"# Cross-AI Review Report (`{partial_id}`)", partial_md)
+            self.assertIn("## Reviewer: `codex` (`?`)", partial_md)
+
+            # 4. Malformed and partial index.jsonl entries emit warnings without failing --list
             index_path = inside_cache / "index.jsonl"
             existing_lines = index_path.read_text(encoding="utf-8").splitlines()
             index_path.write_text(
