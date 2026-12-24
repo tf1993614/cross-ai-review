@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1340,7 +1340,7 @@ def _is_genuine_non_git_error(returncode: int, stderr_text: str) -> bool:
 
 
 def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
-    """Fail fast if an ancestor .git entry exists but is unreadable/unsearchable."""
+    """Fail fast if an ancestor .git entry exists but is unreadable, unsearchable, or broken."""
     if os.environ.get("GIT_DIR"):
         return
     across_fs = os.environ.get("GIT_DISCOVERY_ACROSS_FILESYSTEM", "").strip().lower() in (
@@ -1373,26 +1373,54 @@ def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
 
         dot_git = cur / ".git"
         try:
-            st = os.lstat(dot_git)
+            l_st = os.lstat(dot_git)
         except FileNotFoundError:
             pass
         except OSError as exc:
             raise ReviewError(f"Failed to inspect Git metadata at {dot_git}: {exc}") from exc
         else:
-            if stat.S_ISDIR(st.st_mode):
+            if stat.S_ISLNK(l_st.st_mode):
+                try:
+                    target_st = os.stat(dot_git)
+                except OSError as exc:
+                    raise ReviewError(f"Broken or inaccessible Git metadata symlink at {dot_git}: {exc}") from exc
+            else:
+                target_st = l_st
+
+            if stat.S_ISDIR(target_st.st_mode):
                 if not os.access(dot_git, os.R_OK | os.X_OK):
                     raise ReviewError(f"Inaccessible Git metadata directory: {dot_git}")
                 head_path = dot_git / "HEAD"
                 try:
-                    head_st = os.lstat(head_path)
+                    os.lstat(head_path)
                 except FileNotFoundError:
                     pass
                 except OSError as exc:
                     raise ReviewError(f"Failed to inspect Git HEAD at {head_path}: {exc}") from exc
                 else:
+                    try:
+                        head_st = os.stat(head_path)
+                    except OSError as exc:
+                        raise ReviewError(f"Broken or inaccessible Git HEAD at {head_path}: {exc}") from exc
                     if stat.S_ISREG(head_st.st_mode) and not os.access(head_path, os.R_OK):
                         raise ReviewError(f"Unreadable Git HEAD file: {head_path}")
-            elif stat.S_ISREG(st.st_mode) and not os.access(dot_git, os.R_OK):
+
+                for sub_name in ("objects", "refs"):
+                    sub_path = dot_git / sub_name
+                    try:
+                        os.lstat(sub_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise ReviewError(f"Failed to inspect Git {sub_name} directory at {sub_path}: {exc}") from exc
+                    else:
+                        try:
+                            sub_st = os.stat(sub_path)
+                        except OSError as exc:
+                            raise ReviewError(f"Broken or inaccessible Git {sub_name} directory at {sub_path}: {exc}") from exc
+                        if stat.S_ISDIR(sub_st.st_mode) and not os.access(sub_path, os.X_OK):
+                            raise ReviewError(f"Unsearchable Git {sub_name} directory: {sub_path}")
+            elif stat.S_ISREG(target_st.st_mode) and not os.access(dot_git, os.R_OK):
                 raise ReviewError(f"Unreadable Git metadata file: {dot_git}")
 
         if cur.parent == cur:
@@ -1438,13 +1466,19 @@ def _discover_git_root(resolved_cwd: Path) -> Path | None:
     )
 
 
+def _resolve_archive_root(cache_dir: Path | str) -> Path:
+    """Validate non-empty archive path and resolve user home and symlinks."""
+    cache_raw = str(cache_dir)
+    if not cache_raw.strip():
+        raise ReviewError("Archive cache_dir must be non-empty.")
+    return Path(os.path.realpath(os.path.expanduser(cache_raw)))
+
+
 def _validate_workspace_hygiene(
     cwd: Path | str, cache_dir: Path | str
 ) -> tuple[Path, Path, Path | None]:
     """Validate Workspace Hygiene for cwd and cache_dir without creating directories."""
-    cache_raw = str(cache_dir)
-    if not cache_raw.strip():
-        raise ReviewError("Archive cache_dir must be non-empty.")
+    resolved_cache = _resolve_archive_root(cache_dir)
 
     cwd_raw = str(cwd)
     cwd_expanded = os.path.expanduser(cwd_raw)
@@ -1453,7 +1487,6 @@ def _validate_workspace_hygiene(
     if not os.path.isdir(cwd_expanded):
         raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
     resolved_cwd = Path(os.path.realpath(cwd_expanded))
-    resolved_cache = Path(os.path.realpath(os.path.expanduser(cache_raw)))
 
     git_root = _discover_git_root(resolved_cwd)
     if git_root is not None:
@@ -1511,6 +1544,27 @@ def _is_symlink_entry(parent_fd: int, name: str) -> bool:
     return stat.S_ISLNK(st.st_mode)
 
 
+def _is_path_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode)
+
+
+def _classify_dir_open_error(
+    exc: OSError,
+    *,
+    is_symlink_fn: Callable[[], bool],
+    description: str,
+) -> ReviewError:
+    if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and is_symlink_fn()):
+        return ReviewError(f"Refusing unexpected symlink at {description}")
+    if exc.errno == errno.ENOTDIR:
+        return ReviewError(f"Expected directory at {description}")
+    return ReviewError(f"Failed to open {description}: {exc}")
+
+
 def _open_dir_nofollow(
     parent_fd: int,
     name: str,
@@ -1530,11 +1584,11 @@ def _open_dir_nofollow(
             return None
         raise ReviewError(f"Missing {description}: {name}") from exc
     except OSError as exc:
-        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_entry(parent_fd, name)):
-            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
-        if exc.errno == errno.ENOTDIR:
-            raise ReviewError(f"Expected directory at {description}: {name}") from exc
-        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
+        raise _classify_dir_open_error(
+            exc,
+            is_symlink_fn=lambda: _is_symlink_entry(parent_fd, name),
+            description=f"{description}: {name}",
+        ) from exc
 
 
 def _open_regular_readonly_nofollow(
@@ -1632,11 +1686,11 @@ def _ensure_private_root_fd(root: Path) -> int:
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
         )
     except OSError as exc:
-        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and root.is_symlink()):
-            raise ReviewError(f"Refusing unexpected symlink at archive root: {root}") from exc
-        if exc.errno == errno.ENOTDIR:
-            raise ReviewError(f"Expected directory at archive root: {root}") from exc
-        raise ReviewError(f"Failed to open archive root {root}: {exc}") from exc
+        raise _classify_dir_open_error(
+            exc,
+            is_symlink_fn=lambda: _is_path_symlink(root),
+            description=f"archive root: {root}",
+        ) from exc
 
     try:
         os.fchmod(root_fd, 0o700)
@@ -2072,17 +2126,16 @@ class ReviewArchive(ReadOnlyArchive):
         checks: Mapping[str, Any],
     ) -> None:
         """Persist a smoke-test Attestation record atomically under a single archive .lock."""
-        cache_raw = str(cache_dir)
-        if not cache_raw.strip():
-            raise ReviewError("Archive cache_dir must be non-empty.")
+        root = _resolve_archive_root(cache_dir)
         if reviewer not in VALID_BACKENDS:
             raise ReviewError(f"Unknown reviewer {reviewer!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
         if not isinstance(cli_version, str) or not cli_version.strip():
             raise ReviewError("Attestation cli_version must be a non-empty string.")
+        if not str(binary_path).strip():
+            raise ReviewError("Attestation binary_path must be non-empty.")
         if not isinstance(checks, Mapping):
             raise ReviewError("Attestation checks must be a mapping.")
 
-        root = Path(os.path.realpath(os.path.expanduser(cache_raw)))
         root_fd = _ensure_writable_layout_fd(root)
         try:
             with _exclusive_archive_lock(root_fd):

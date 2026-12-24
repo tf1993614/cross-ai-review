@@ -1360,6 +1360,16 @@ def _snapshot_archive_state(cache_dir: Path) -> dict[str, tuple[str, int, bytes 
     return state
 
 
+def _cleanup_child_process(proc: subprocess.Popen[str]) -> None:
+    """Terminate and reap a test helper subprocess and close its pipes."""
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+
+
 def _spawn_lock_holder(
     test_case: unittest.TestCase,
     lock_path: Path,
@@ -1507,12 +1517,7 @@ class ReadOnlyArchiveTests(unittest.TestCase):
                         self.assertTrue(done.wait(timeout=5), f"{op_name} did not unblock after LOCK_EX release")
                         worker.join(timeout=5)
                     finally:
-                        if holder.poll() is None:
-                            holder.kill()
-                            holder.wait(timeout=5)
-                        for stream in (holder.stdin, holder.stdout, holder.stderr):
-                            if stream is not None and not stream.closed:
-                                stream.close()
+                        _cleanup_child_process(holder)
 
                     self.assertEqual(len(outcome), 1)
                     self.assertEqual(outcome[0][0], "ok", f"{op_name} raised {outcome[0][1]}")
@@ -2057,6 +2062,14 @@ class ReviewArchiveTests(unittest.TestCase):
                 with self.assertRaises(review.ReviewError):
                     review.ReviewArchive.open(fake_home, fake_home)
 
+    def _assert_open_fails_without_creating(
+        self, cwd: Path, *cache_dirs: Path
+    ) -> None:
+        for cache_dir in cache_dirs:
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open(cwd, cache_dir)
+            self.assertFalse(cache_dir.exists())
+
     def test_open_fails_fast_on_operational_git_root_errors_without_creating_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2068,62 +2081,83 @@ class ReviewArchiveTests(unittest.TestCase):
             bad_cfg_nested.mkdir(parents=True)
             self.assertEqual(_git(bad_cfg_repo, "init").returncode, 0)
             (bad_cfg_repo / ".git" / "config").write_text("[broken\n", encoding="utf-8")
-            nested_cache = bad_cfg_repo / ".review-cache"
-            for target_cache in (nested_cache, outside_cache):
-                with self.assertRaises(review.ReviewError):
-                    review.ReviewArchive.open(bad_cfg_nested, target_cache)
-            self.assertFalse(nested_cache.exists())
-            self.assertFalse(outside_cache.exists())
+            self._assert_open_fails_without_creating(
+                bad_cfg_nested, bad_cfg_repo / ".review-cache", outside_cache
+            )
 
             # 2. Real broken .git gitdir pointer file in nested workspace
             broken_gf_repo = root / "broken_gitfile"
             broken_gf_nested = broken_gf_repo / "nested" / "sub"
             broken_gf_nested.mkdir(parents=True)
             (broken_gf_repo / ".git").write_text("gitdir: /nonexistent/path\n", encoding="utf-8")
-            gf_cache = broken_gf_repo / ".review-cache"
-            for target_cache in (gf_cache, outside_cache):
-                with self.assertRaises(review.ReviewError):
-                    review.ReviewArchive.open(broken_gf_nested, target_cache)
-            self.assertFalse(gf_cache.exists())
-            self.assertFalse(outside_cache.exists())
+            self._assert_open_fails_without_creating(
+                broken_gf_nested, broken_gf_repo / ".review-cache", outside_cache
+            )
 
             # 3. Real cwd inside .git directory ("must be run in a work tree")
             normal_repo = root / "normal_repo"
             normal_repo.mkdir()
             self.assertEqual(_git(normal_repo, "init").returncode, 0)
-            with self.assertRaises(review.ReviewError):
-                review.ReviewArchive.open(normal_repo / ".git", outside_cache)
-            self.assertFalse(outside_cache.exists())
+            self._assert_open_fails_without_creating(normal_repo / ".git", outside_cache)
 
-            # 4. Unreadable .git and unreadable .git/HEAD (Git 2.25.1 silently falls back if unchecked)
+            # 4. Inaccessible .git subdirs/files & broken symlinks (Git 2.25.1 silently falls back if unchecked)
             if os.geteuid() != 0:
                 perm_repo = root / "perm_repo"
                 perm_nested = perm_repo / "nested" / "sub"
                 perm_nested.mkdir(parents=True)
                 self.assertEqual(_git(perm_repo, "init").returncode, 0)
                 perm_cache = perm_repo / ".review-cache"
-
                 dot_git = perm_repo / ".git"
+
+                for target, locked_mode, restore_mode in (
+                    (dot_git, 0o000, 0o700),
+                    (dot_git / "HEAD", 0o000, 0o600),
+                    (dot_git / "objects", 0o000, 0o700),
+                    (dot_git / "refs", 0o000, 0o700),
+                ):
+                    with self.subTest(chmod_target=target.name):
+                        os.chmod(target, locked_mode)
+                        try:
+                            self._assert_open_fails_without_creating(perm_nested, perm_cache, outside_cache)
+                        finally:
+                            os.chmod(target, restore_mode)
+
+                # Symlinked .git -> unreadable dir
+                sym_repo = root / "sym_repo"
+                sym_nested = sym_repo / "nested" / "sub"
+                sym_nested.mkdir(parents=True)
+                os.symlink(dot_git, sym_repo / ".git")
                 os.chmod(dot_git, 0o000)
                 try:
-                    for target_cache in (perm_cache, outside_cache):
-                        with self.assertRaises(review.ReviewError):
-                            review.ReviewArchive.open(perm_nested, target_cache)
-                    self.assertFalse(perm_cache.exists())
-                    self.assertFalse(outside_cache.exists())
+                    self._assert_open_fails_without_creating(sym_nested, sym_repo / ".review-cache", outside_cache)
                 finally:
                     os.chmod(dot_git, 0o700)
 
-                head_file = dot_git / "HEAD"
-                os.chmod(head_file, 0o000)
+                # Symlinked .git/HEAD -> unreadable file
+                sym_head_repo = root / "sym_head_repo"
+                sym_head_nested = sym_head_repo / "nested" / "sub"
+                sym_head_nested.mkdir(parents=True)
+                self.assertEqual(_git(sym_head_repo, "init").returncode, 0)
+                unreadable_head = root / "unreadable_head_target"
+                unreadable_head.write_text("ref: refs/heads/master\n", encoding="utf-8")
+                (sym_head_repo / ".git" / "HEAD").unlink()
+                os.symlink(unreadable_head, sym_head_repo / ".git" / "HEAD")
+                os.chmod(unreadable_head, 0o000)
                 try:
-                    for target_cache in (perm_cache, outside_cache):
-                        with self.assertRaises(review.ReviewError):
-                            review.ReviewArchive.open(perm_nested, target_cache)
-                    self.assertFalse(perm_cache.exists())
-                    self.assertFalse(outside_cache.exists())
+                    self._assert_open_fails_without_creating(
+                        sym_head_nested, sym_head_repo / ".review-cache", outside_cache
+                    )
                 finally:
-                    os.chmod(head_file, 0o600)
+                    os.chmod(unreadable_head, 0o600)
+
+            # Dangling symlinked .git in nested workspace
+            dangling_repo = root / "dangling_repo"
+            dangling_nested = dangling_repo / "nested" / "sub"
+            dangling_nested.mkdir(parents=True)
+            os.symlink(root / "missing_gitdir", dangling_repo / ".git")
+            self._assert_open_fails_without_creating(
+                dangling_nested, dangling_repo / ".review-cache", outside_cache
+            )
 
             # 5. Fake git CLI covering dubious ownership, non-128 exit, empty stdout, missing git, and mount boundary
             plain_work = root / "plain_work"
@@ -2187,6 +2221,10 @@ class ReviewArchiveTests(unittest.TestCase):
             cache.mkdir(parents=True, mode=0o755)
             os.chmod(ancestor / "nested", 0o755)
             os.chmod(cache, 0o755)
+            for sub in ("runs", "locks"):
+                sub_dir = cache / sub
+                sub_dir.mkdir(mode=0o755)
+                os.chmod(sub_dir, 0o755)
 
             lock_file = cache / ".lock"
             lock_file.write_text("", encoding="utf-8")
@@ -2206,7 +2244,7 @@ class ReviewArchiveTests(unittest.TestCase):
                 )
             self.assertIn("malformed verified_backends.json", err_buf.getvalue())
 
-            # Ancestors stay 0o755 while root, runs/, locks/ are 0o700 and .lock/attestation are 0o600
+            # Ancestors stay 0o755 while pre-existing loose root, runs/, locks/ tighten to 0o700 and .lock/attestation to 0o600
             self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((ancestor / "nested").stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
@@ -2215,7 +2253,17 @@ class ReviewArchiveTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(attest_file.stat().st_mode), 0o600)
 
-            # Second backend merges cleanly without losing the first
+            # Lazy creation on a brand-new archive creates root, runs/, locks/ at 0o700 without modifying 0o755 ancestor
+            fresh_cache = ancestor / "fresh_archive"
+            review.ReviewArchive.record_attestation(fresh_cache, "codex", "codex-cli 0.179.0", "/opt/bin/codex", {})
+            self.assertEqual(stat.S_IMODE(ancestor.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(fresh_cache.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((fresh_cache / "runs").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((fresh_cache / "locks").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((fresh_cache / ".lock").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((fresh_cache / "verified_backends.json").stat().st_mode), 0o600)
+
+            # Second Reviewer merges cleanly without losing the first
             review.ReviewArchive.record_attestation(
                 cache,
                 "claude",
@@ -2238,12 +2286,14 @@ class ReviewArchiveTests(unittest.TestCase):
             loaded_after_reset = review.ReviewArchive.open_readonly(cache).load_attestations()
             self.assertEqual(set(loaded_after_reset), {"agy"})
 
-            # Validation errors reject invalid inputs before creating a fresh cache
+            # Validation errors reject invalid inputs before creating a fresh Review Archive
             bad_cache = root / "bad_arg_cache"
             for bad_args in (
                 (bad_cache, "unknown", "1.0", "/bin/x", {}),
                 (bad_cache, "codex", "", "/bin/x", {}),
                 (bad_cache, "codex", "   ", "/bin/x", {}),
+                (bad_cache, "codex", "1.0", "", {}),
+                (bad_cache, "codex", "1.0", "   ", {}),
                 ("", "codex", "1.0", "/bin/x", {}),
                 (bad_cache, "codex", "1.0", "/bin/x", ["not-a-mapping"]),
             ):
@@ -2340,12 +2390,7 @@ class ReviewArchiveTests(unittest.TestCase):
                 self.assertTrue(done.wait(timeout=5), "record_attestation did not finish after LOCK_EX release")
                 worker.join(timeout=5)
             finally:
-                if holder.poll() is None:
-                    holder.kill()
-                    holder.wait(timeout=5)
-                for stream in (holder.stdin, holder.stdout, holder.stderr):
-                    if stream is not None and not stream.closed:
-                        stream.close()
+                _cleanup_child_process(holder)
 
             self.assertEqual(outcome, [("ok", None)])
 
@@ -2393,12 +2438,7 @@ mod.ReviewArchive.record_attestation({str(cache)!r}, "claude", "2.1.335", "/bin/
                 stderr_out = child.stderr.read() if child.stderr is not None else ""
                 self.assertEqual(rc, 0, stderr_out)
             finally:
-                if child.poll() is None:
-                    child.kill()
-                    child.wait(timeout=5)
-                for stream in (child.stdin, child.stdout, child.stderr):
-                    if stream is not None and not stream.closed:
-                        stream.close()
+                _cleanup_child_process(child)
 
             loaded = review.ReviewArchive.open_readonly(cache).load_attestations()
             self.assertEqual(set(loaded), {"codex", "claude", "agy"})
