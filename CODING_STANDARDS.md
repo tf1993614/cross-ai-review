@@ -12,14 +12,16 @@ Judgement calls and domain invariants for `/code-review` (mechanical checks live
 ## POSIX & Persistence Invariants
 
 - Split JSONL strictly on `"\n"` (`raw.split("\n")`) rather than `.splitlines()` so unescaped `\u2028`/`\u2029`/`\x85` inside JSON strings stay intact.
-- When opening directories with `O_DIRECTORY | O_NOFOLLOW` on Linux, classify symlinks explicitly on `ENOTDIR` via `os.lstat` (`S_ISLNK`).
 - When opening regular files read-only (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`), verify `stat.S_ISREG(os.fstat(fd).st_mode)` immediately to reject directories, FIFOs, and sockets cleanly.
+- Assign every opened file descriptor (including lazily created subdirectory descriptors) to a `finally`-closed owner (`ActiveRun`, `_PruneState`, or local `try/finally`) before any subsequent fallible call; never propagate a newly opened descriptor only via a normal `return`.
+- Branch production error recovery on dedicated `ReviewError` subclasses (such as `_UnexpectedSymlinkError`) or explicit `errno`/`os.lstat` checks rather than error-message substrings so untrusted metadata text cannot alter control flow.
+- Keep authoritative `meta.json` writes and derived `index.jsonl`/`latest` updates inside the same `.lock` critical section, and apply identical `_validate_run_meta_structure` flags across readers, pruners, and index reconcilers.
 - On Git 2.25.1, `git rev-parse --show-toplevel` silently returns `not a git repository` when `.git`, `.git/HEAD`, `.git/objects`, or `.git/refs` is unreadable/unsearchable or a broken symlink; classify genuine non-Git directories only after confirming no ancestor `.git` entry is inaccessible or broken.
 - Keep JSON and Markdown report renderers strictly memory-backed (`ArchivedRun`) without reopening response files from disk, and use `.get(...)` defaults on optional display fields so minimal/partial `meta.json` or `index.jsonl` entries render without `KeyError`.
 
-## Offline Test Standards (`tests/test_review.py`)
+## Offline Test Standards (`tests/`)
 
-- Target agreed public seams using local-substitutable dependencies (real temp dirs, real cross-process `fcntl.flock`, real local `git` repos, and fake CLI scripts on `PATH`).
+- Target agreed public seams using local-substitutable dependencies (real temp dirs, real cross-process `fcntl.flock`, real local `git` repos, and fake CLI scripts on `PATH`), and derive expected external contracts (such as ADR-0002 `<reviewer>-<sha16>.lock` filenames) independently rather than calling private `review._*` helpers.
 - Synchronize cross-process lock and concurrency tests with readiness pipes or barriers rather than `sleep`.
 - Terminate/reap child processes before reading stderr/stdout on failure; read child pipes only after verifying failure, never as an eagerly evaluated argument to `assert*(..., msg)` while the child waits on `stdin`.
 - Assert a diagnostic substring from the expected failure path when testing fake-CLI or Git errors (never bare `assertRaises(ReviewError)` alone) so broken shims (e.g. `exit 127` on narrowed `PATH`) cannot pass falsely.

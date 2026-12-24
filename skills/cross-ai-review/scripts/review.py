@@ -2147,7 +2147,11 @@ class ReadOnlyArchive:
         except FileNotFoundError:
             return None
         except OSError as exc:
-            raise ReviewError(f"Invalid review archive root {self._root}: {exc}") from exc
+            raise _classify_dir_open_error(
+                exc,
+                is_symlink_fn=lambda: _is_path_symlink(self._root),
+                description=f"archive root: {self._root}",
+            ) from exc
 
     @contextmanager
     def _shared_archive_lock(self, root_fd: int) -> Iterator[None]:

@@ -2,19 +2,20 @@
 
 ## Automated Checks
 
-Run the full check suite (shell syntax, `mypy --python-version 3.11` and `ruff --select F,B` across `review.py`, `test_review.py`, and `smoke_test.py`, and timeout-guarded offline `unittest` suite with host Reviewer CLI sentinels on `PATH`) via:
+Run the full check suite (shell syntax, `mypy --python-version 3.11` and `ruff --select F,B` across `review.py` and `tests/`, `O_DIRECTORY` symlink-classification AST guardrail, and buffered timeout-guarded offline `unittest` suite `tests/test_*.py` with host Reviewer CLI sentinels on `PATH`) via:
 
 ```bash
 ./scripts/check.sh
 ```
 
-During TDD red/green slices, run a single test class or method under a 30s timeout guard:
+During TDD red/green slices, run static checks or a single test class/method (30s timeout guard):
 
 ```bash
+./scripts/check.sh --lint
 ./scripts/check.sh --test tests.test_review.ReadOnlyArchiveTests
 ```
 
-Always guard test runs with `timeout` (handled automatically by `./scripts/check.sh`) so pipe or lock regressions fail fast instead of hanging.
+New offline tests may be added as separate seam-scoped `tests/test_*.py` modules rather than growing `tests/test_review.py` indefinitely. Always guard test runs with `timeout` (handled automatically by `./scripts/check.sh`) so pipe or lock regressions fail fast instead of hanging.
 
 ## Two-Axis `/code-review` Commands
 
