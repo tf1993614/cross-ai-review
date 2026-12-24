@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 import errno
 import fcntl
 import hashlib
@@ -916,7 +916,8 @@ class ClaudeAdapter(BaseAdapter):
         session_id = obj.get("session_id") if isinstance(obj.get("session_id"), str) and obj.get("session_id") else None
         result_text = str(obj.get("result") or "").strip()
         is_error = bool(obj.get("is_error"))
-        denials = obj.get("permission_denials") if isinstance(obj.get("permission_denials"), list) else []
+        raw_denials = obj.get("permission_denials")
+        denials: list[Any] = raw_denials if isinstance(raw_denials, list) else []
 
         actual_model: str | None = None
         model_usage = obj.get("modelUsage")
@@ -1056,7 +1057,8 @@ class AgyAdapter(BaseAdapter):
         status_str = str(obj.get("status") or "")
         resp_text = str(obj.get("response") or "").strip()
         json_error = str(obj.get("error") or "").strip()
-        denied_actions = obj.get("denied_actions") if isinstance(obj.get("denied_actions"), list) else []
+        raw_denied = obj.get("denied_actions")
+        denied_actions: list[Any] = raw_denied if isinstance(raw_denied, list) else []
 
         actual_model = obj.get("model") if isinstance(obj.get("model"), str) else None
         observed_read = False

@@ -1618,9 +1618,12 @@ os.close(fd)
                         os.mkfifo(lock_path)
 
                     archive = review.ReviewArchive.open_readonly(cache)
-                    for fn in (archive.list_runs, archive.load_attestations, lambda: archive.load_run("latest")):
-                        with self.assertRaises(review.ReviewError):
-                            fn()
+                    with self.assertRaises(review.ReviewError):
+                        archive.list_runs()
+                    with self.assertRaises(review.ReviewError):
+                        archive.load_attestations()
+                    with self.assertRaises(review.ReviewError):
+                        archive.load_run("latest")
 
     def _assert_symlink_rejected(
         self,
