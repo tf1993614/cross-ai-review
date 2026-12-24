@@ -1702,10 +1702,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--effort", default="", help="Reasoning effort override.")
     parser.add_argument("--profile", default=None, help="Codex profile overlay (e.g. deepseek).")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SEC, help="Per-reviewer timeout in seconds.")
-    parser.add_argument("--resume", default="", help="Resume archived run ('latest' or '<run_id>').")
+    parser.add_argument("--resume", default=None, help="Resume archived run ('latest' or '<run_id>').")
     parser.add_argument("--list", action="store_true", help="List recent archived review runs.")
     parser.add_argument("--limit", type=int, default=20, help="Max runs printed by --list.")
-    parser.add_argument("--show", default="", help="Show archived run details ('latest' or '<run_id>').")
+    parser.add_argument("--show", default=None, help="Show archived run details ('latest' or '<run_id>').")
     parser.add_argument("--prune", action="store_true", help="Delete expired archived runs older than --keep-days.")
     parser.add_argument("--keep-days", type=int, default=30, help="Retention window in days for --prune.")
     parser.add_argument(
@@ -1717,9 +1717,46 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Mutually exclusive explicit CLI mode flags: (flag_name, argparse_attr, mode_name).
+# Adding a new CLI mode (e.g. --check-backends) requires adding its flag to
+# _build_arg_parser() and appending one entry here.
+CLI_MODE_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("--list", "list", "list"),
+    ("--show", "show", "show"),
+    ("--prune", "prune", "prune"),
+    ("--resume", "resume", "resume"),
+)
+
+
+def resolve_cli_mode(args: argparse.Namespace) -> str:
+    """Return the active CLI mode ('list', 'show', 'prune', 'resume', or 'review') before filesystem access."""
+    selected: list[tuple[str, str, Any]] = []
+    for flag, attr, mode_name in CLI_MODE_FLAGS:
+        val = getattr(args, attr, None)
+        active = val if isinstance(val, bool) else val is not None
+        if active:
+            selected.append((flag, mode_name, val))
+
+    if len(selected) > 1:
+        flags_str = ", ".join(flag for flag, _, _ in selected)
+        allowed = ", ".join(flag for flag, _, _ in CLI_MODE_FLAGS)
+        raise ReviewError(
+            f"Conflicting CLI mode flags: {flags_str}. Specify at most one of {allowed} (or omit all for a fresh review)."
+        )
+
+    if len(selected) == 1:
+        flag, mode_name, val = selected[0]
+        if isinstance(val, str) and not val.strip():
+            raise ReviewError(f"{flag} requires a non-empty value.")
+        return mode_name
+
+    return "review"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    cli_mode = resolve_cli_mode(args)
 
     if args.timeout <= 0:
         raise ReviewError("--timeout must be greater than 0.")
@@ -1727,7 +1764,7 @@ def main(argv: list[str] | None = None) -> int:
     resolved_cwd, resolved_cache, _ = resolve_and_validate_paths(args.cwd, args.cache_dir)
     runs_dir, locks_dir = init_cache_tree(resolved_cache)
 
-    if args.list:
+    if cli_mode == "list":
         entries = read_index_entries(resolved_cache)
         shown = list(reversed(entries))[: max(0, args.limit)]
         if args.json:
@@ -1740,7 +1777,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{item['run_id']}  {item['created_at']}  mode={item['mode']}  cwd={item['cwd']}  [{revs}]")
         return 0
 
-    if args.show:
+    if cli_mode == "show":
+        assert args.show is not None
         target_dir = resolve_run_ref(resolved_cache, args.show)
         meta = load_run_meta(target_dir)
         if args.json:
@@ -1755,7 +1793,7 @@ def main(argv: list[str] | None = None) -> int:
             print(format_markdown_report(meta, target_dir), end="")
         return 0
 
-    if args.prune:
+    if cli_mode == "prune":
         result = prune_archive(resolved_cache, args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1767,11 +1805,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     host = detect_host(args.host, os.environ)
-    is_resume = bool(args.resume)
+    is_resume = cli_mode == "resume"
     parent_meta: dict[str, Any] | None = None
     parent_run_id: str | None = None
 
     if is_resume:
+        assert args.resume is not None
         parent_dir = resolve_run_ref(resolved_cache, args.resume)
         parent_meta = load_run_meta(parent_dir)
         parent_run_id = parent_meta["run_id"]

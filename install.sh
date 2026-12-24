@@ -6,27 +6,8 @@ set -euo pipefail
 # Antigravity, Claude Code, and Codex global skill folders.
 # Never overwrites real directories or symlinks pointing elsewhere.
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-SKILL_SRC="${SCRIPT_DIR}/skills/cross-ai-review"
-CACHE_DIR="${CROSS_AI_REVIEW_CACHE_DIR:-$HOME/.cache/cross-ai-review}"
-
-TARGETS=(
-  "$HOME/.gemini/config/skills/cross-ai-review"
-  "$HOME/.claude/skills/cross-ai-review"
-  "$HOME/.codex/skills/cross-ai-review"
-)
-
-MODE="install"
-for arg in "$@"; do
-  case "$arg" in
-    --check)
-      MODE="check"
-      ;;
-    --uninstall)
-      MODE="uninstall"
-      ;;
-    -h|--help)
-      cat <<'EOF'
+usage() {
+  cat <<'EOF'
 Usage: install.sh [--check | --uninstall]
 
 Default (no flags): Create idempotent symlinks for Antigravity, Claude Code, and Codex.
@@ -34,7 +15,21 @@ Default (no flags): Create idempotent symlinks for Antigravity, Claude Code, and
 --check:     Verify symlink health, Python >= 3.11, CLI versions, attestations, and global hook/MCP notices.
 --uninstall: Remove only symlinks pointing directly to this repository's skill directory.
 EOF
-      exit 0
+}
+
+SEEN_CHECK=0
+SEEN_UNINSTALL=0
+SHOW_HELP=0
+for arg in "$@"; do
+  case "$arg" in
+    --check)
+      SEEN_CHECK=1
+      ;;
+    --uninstall)
+      SEEN_UNINSTALL=1
+      ;;
+    -h|--help)
+      SHOW_HELP=1
       ;;
     *)
       echo "ERROR: Unknown option '$arg'. Supported: --check, --uninstall, --help" >&2
@@ -43,10 +38,38 @@ EOF
   esac
 done
 
+if [ "$SEEN_CHECK" -eq 1 ] && [ "$SEEN_UNINSTALL" -eq 1 ]; then
+  echo "ERROR: Conflicting mode flags: --check and --uninstall cannot be combined." >&2
+  exit 1
+fi
+
+if [ "$SHOW_HELP" -eq 1 ]; then
+  usage
+  exit 0
+fi
+
+if [ "$SEEN_CHECK" -eq 1 ]; then
+  MODE="check"
+elif [ "$SEEN_UNINSTALL" -eq 1 ]; then
+  MODE="uninstall"
+else
+  MODE="install"
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SKILL_SRC="${SCRIPT_DIR}/skills/cross-ai-review"
+CACHE_DIR="${CROSS_AI_REVIEW_CACHE_DIR:-$HOME/.cache/cross-ai-review}"
+
 if [ ! -f "$SKILL_SRC/SKILL.md" ] || [ ! -f "$SKILL_SRC/scripts/review.py" ]; then
   echo "ERROR: Skill source missing under $SKILL_SRC" >&2
   exit 1
 fi
+
+TARGETS=(
+  "$HOME/.gemini/config/skills/cross-ai-review"
+  "$HOME/.claude/skills/cross-ai-review"
+  "$HOME/.codex/skills/cross-ai-review"
+)
 
 resolve_path() {
   python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
@@ -103,7 +126,9 @@ do_install() {
     fi
   done
 
-  chmod +x "$SKILL_SRC/scripts/review.py"
+  if [ ! -x "$SKILL_SRC/scripts/review.py" ]; then
+    chmod +x "$SKILL_SRC/scripts/review.py"
+  fi
   echo "Install complete. Run '$0 --check' to verify environment readiness."
 }
 

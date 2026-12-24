@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1059,6 +1060,226 @@ time.sleep(5)
             p6 = subprocess.run([str(INSTALL_SH), "--uninstall"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(p6.returncode, 0)
             self.assertTrue(foreign_link.is_symlink())
+
+
+class CliModeExclusivityTests(unittest.TestCase):
+    def test_conflicting_cli_modes_fail_before_filesystem_access(self) -> None:
+        mode_args: tuple[list[str], ...] = (
+            ["--list"],
+            ["--show", "latest"],
+            ["--prune"],
+            ["--resume", "latest"],
+        )
+        combos: list[list[str]] = [a + b for a, b in itertools.combinations(mode_args, 2)]
+        combos.append([arg for group in mode_args for arg in group])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, combo in enumerate(combos):
+                cwd = root / f"missing_cwd_{idx}"
+                cache = root / f"missing_cache_{idx}"
+                self.assertFalse(cwd.exists())
+                self.assertFalse(cache.exists())
+                with self.subTest(combo=combo):
+                    with self.assertRaises(review.ReviewError) as ctx:
+                        review.main([*combo, "--cwd", str(cwd), "--cache-dir", str(cache)])
+                    self.assertIn("Conflicting", str(ctx.exception))
+                    self.assertFalse(cwd.exists(), f"{combo} created cwd")
+                    self.assertFalse(cache.exists(), f"{combo} created cache_dir")
+
+            sub_cwd = root / "sub_missing_cwd"
+            sub_cache = root / "sub_missing_cache"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REVIEW_PY),
+                    "--list",
+                    "--prune",
+                    "--cwd",
+                    str(sub_cwd),
+                    "--cache-dir",
+                    str(sub_cache),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Conflicting", proc.stderr)
+            self.assertFalse(sub_cwd.exists())
+            self.assertFalse(sub_cache.exists())
+
+    def test_empty_show_and_resume_values_conflict_or_fail_before_filesystem_access(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for idx, argv in enumerate((["--list", "--show", ""], ["--prune", "--resume", ""])):
+                cwd = root / f"conflict_empty_cwd_{idx}"
+                cache = root / f"conflict_empty_cache_{idx}"
+                with self.subTest(argv=argv):
+                    with self.assertRaises(review.ReviewError) as ctx:
+                        review.main([*argv, "--cwd", str(cwd), "--cache-dir", str(cache)])
+                    self.assertIn("Conflicting", str(ctx.exception))
+                    self.assertFalse(cwd.exists())
+                    self.assertFalse(cache.exists())
+
+            for idx, argv in enumerate(
+                (["--show", ""], ["--show", "   "], ["--resume", ""], ["--resume", "   "])
+            ):
+                cwd = root / f"standalone_empty_cwd_{idx}"
+                cache = root / f"standalone_empty_cache_{idx}"
+                with self.subTest(argv=argv):
+                    with self.assertRaises(review.ReviewError) as ctx:
+                        review.main([*argv, "--cwd", str(cwd), "--cache-dir", str(cache)])
+                    self.assertIn("requires a non-empty value", str(ctx.exception))
+                    self.assertFalse(cwd.exists())
+                    self.assertFalse(cache.exists())
+
+
+class InstallerModeAndPermissionTests(unittest.TestCase):
+    def _stage_isolated_installer(
+        self, root: Path, *, include_skill_src: bool = True
+    ) -> tuple[Path, Path | None, Path | None, dict[str, str]]:
+        repo = root / "repo"
+        repo.mkdir()
+        tmp_install = repo / "install.sh"
+        shutil.copy2(INSTALL_SH, tmp_install)
+        os.chmod(tmp_install, 0o755)
+
+        fake_home = root / "home"
+        fake_home.mkdir()
+        cache_dir = root / "cache"
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        os.symlink(sys.executable, bin_dir / "python3")
+
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "CROSS_AI_REVIEW_CACHE_DIR": str(cache_dir),
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+        }
+
+        if not include_skill_src:
+            return tmp_install, None, None, env
+
+        skill_src = repo / "skills" / "cross-ai-review"
+        scripts_dir = skill_src / "scripts"
+        scripts_dir.mkdir(parents=True)
+        (skill_src / "SKILL.md").write_text("---\nname: cross-ai-review\n---\n", encoding="utf-8")
+        tmp_review_py = scripts_dir / "review.py"
+        tmp_review_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        os.chmod(tmp_review_py, 0o755)
+        return tmp_install, skill_src, tmp_review_py, env
+
+    def _run_installer_with_umask(
+        self, install_sh: Path, env: dict[str, str], *args: str, umask_val: str = "0022"
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", f'umask {umask_val} && exec "$1" "${{@:2}}"', "_", str(install_sh), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_installer_rejects_conflicting_modes_before_touching_symlinks_or_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp_install, skill_src, tmp_review_py, env = self._stage_isolated_installer(root)
+            assert skill_src is not None and tmp_review_py is not None
+            fake_home = Path(env["HOME"])
+
+            init = self._run_installer_with_umask(tmp_install, env)
+            self.assertEqual(init.returncode, 0, init.stderr)
+
+            targets = (
+                fake_home / ".gemini/config/skills/cross-ai-review",
+                fake_home / ".claude/skills/cross-ai-review",
+                fake_home / ".codex/skills/cross-ai-review",
+            )
+            os.chmod(tmp_review_py, 0o644)
+
+            for args in (
+                ("--check", "--uninstall"),
+                ("--uninstall", "--check"),
+                ("--check", "--uninstall", "--help"),
+            ):
+                with self.subTest(args=args):
+                    proc = self._run_installer_with_umask(tmp_install, env, *args)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("Conflicting", proc.stderr)
+                    for target in targets:
+                        self.assertTrue(target.is_symlink(), f"Symlink removed/altered by {args}: {target}")
+                        self.assertEqual(os.path.realpath(target), os.path.realpath(skill_src))
+                    self.assertEqual(stat.S_IMODE(tmp_review_py.stat().st_mode), 0o644)
+
+    def test_installer_validates_arguments_before_source_directory_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            standalone_install, _, _, env = self._stage_isolated_installer(
+                root, include_skill_src=False
+            )
+            env_no_home = dict(env)
+            env_no_home.pop("HOME", None)
+            env_no_home.pop("CROSS_AI_REVIEW_CACHE_DIR", None)
+
+            for run_env in (env, env_no_home):
+                conflict = self._run_installer_with_umask(
+                    standalone_install, run_env, "--check", "--uninstall"
+                )
+                self.assertNotEqual(conflict.returncode, 0)
+                self.assertIn("Conflicting", conflict.stderr)
+                self.assertNotIn("Skill source missing", conflict.stderr)
+
+                unknown = self._run_installer_with_umask(
+                    standalone_install, run_env, "--unknown-flag"
+                )
+                self.assertNotEqual(unknown.returncode, 0)
+                self.assertIn("Unknown option", unknown.stderr)
+                self.assertNotIn("Skill source missing", unknown.stderr)
+
+                help_proc = self._run_installer_with_umask(
+                    standalone_install, run_env, "--help"
+                )
+                self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+                self.assertIn("Usage:", help_proc.stdout)
+
+            missing_src = self._run_installer_with_umask(standalone_install, env)
+            self.assertNotEqual(missing_src.returncode, 0)
+            self.assertIn("Skill source missing", missing_src.stderr)
+
+    def test_installer_check_never_modifies_permissions_and_install_only_chmods_when_non_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tmp_install, _, tmp_review_py, env = self._stage_isolated_installer(root)
+            assert tmp_review_py is not None
+
+            init = self._run_installer_with_umask(tmp_install, env)
+            self.assertEqual(init.returncode, 0, init.stderr)
+
+            # Case A: --check on 0o644 fails and never modifies mode
+            os.chmod(tmp_review_py, 0o644)
+            chk_nonexec = self._run_installer_with_umask(tmp_install, env, "--check")
+            self.assertNotEqual(chk_nonexec.returncode, 0)
+            self.assertIn("not executable", chk_nonexec.stderr)
+            self.assertEqual(stat.S_IMODE(tmp_review_py.stat().st_mode), 0o644)
+
+            # Case B: --check on 0o700 succeeds and preserves exact mode
+            os.chmod(tmp_review_py, 0o700)
+            chk_exec = self._run_installer_with_umask(tmp_install, env, "--check")
+            self.assertEqual(chk_exec.returncode, 0, chk_exec.stderr)
+            self.assertEqual(stat.S_IMODE(tmp_review_py.stat().st_mode), 0o700)
+
+            # Case C: default install on already-executable 0o700 skips chmod +x
+            inst_exec = self._run_installer_with_umask(tmp_install, env, umask_val="0022")
+            self.assertEqual(inst_exec.returncode, 0, inst_exec.stderr)
+            self.assertEqual(stat.S_IMODE(tmp_review_py.stat().st_mode), 0o700)
+
+            # Case D: default install on non-executable 0o644 makes review.py executable
+            os.chmod(tmp_review_py, 0o644)
+            inst_nonexec = self._run_installer_with_umask(tmp_install, env, umask_val="0022")
+            self.assertEqual(inst_nonexec.returncode, 0, inst_nonexec.stderr)
+            self.assertTrue(os.access(tmp_review_py, os.X_OK))
 
 
 if __name__ == "__main__":
