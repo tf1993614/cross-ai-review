@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Mapping
+from typing import Any, BinaryIO, Literal, Mapping
 import uuid
 
 VALID_BACKENDS: tuple[str, ...] = ("codex", "claude", "agy")
@@ -102,6 +102,10 @@ class ReviewError(Exception):
     def __init__(self, message: str, exit_code: int = 1) -> None:
         super().__init__(message)
         self.exit_code = exit_code
+
+
+class _UnexpectedSymlinkError(ReviewError):
+    """Internal ReviewError raised when O_NOFOLLOW or lstat detects an unexpected symlink."""
 
 
 @dataclass
@@ -1480,7 +1484,7 @@ def _classify_dir_open_error(
     description: str,
 ) -> ReviewError:
     if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and is_symlink_fn()):
-        return ReviewError(f"Refusing unexpected symlink at {description}")
+        return _UnexpectedSymlinkError(f"Refusing unexpected symlink at {description}")
     if exc.errno == errno.ENOTDIR:
         return ReviewError(f"Expected directory at {description}")
     return ReviewError(f"Failed to open {description}: {exc}")
@@ -1512,6 +1516,48 @@ def _open_dir_nofollow(
         ) from exc
 
 
+def _open_regular_nofollow(
+    dir_fd: int,
+    name: str,
+    *,
+    flags: int,
+    description: str,
+    allow_missing: bool = False,
+    tighten_mode: bool = False,
+    truncate: bool = False,
+) -> tuple[int, os.stat_result] | None:
+    """Open a regular file under dir_fd without following symlinks or blocking on FIFOs."""
+    _validate_plain_basename(name, field_name=description)
+    try:
+        fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return None
+        raise ReviewError(f"Missing {description}: {name}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _UnexpectedSymlinkError(f"Refusing unexpected symlink at {description}: {name}") from exc
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise ReviewError(f"Expected regular file at {description}: {name}") from exc
+        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ReviewError(f"Expected regular file at {description}: {name}")
+        if tighten_mode:
+            os.fchmod(fd, 0o600)
+        if truncate:
+            os.ftruncate(fd, 0)
+    except ReviewError:
+        os.close(fd)
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise ReviewError(f"Failed to prepare {description} {name!r}: {exc}") from exc
+    return fd, st
+
+
 def _open_regular_readonly_nofollow(
     dir_fd: int,
     name: str,
@@ -1519,31 +1565,14 @@ def _open_regular_readonly_nofollow(
     description: str,
     allow_missing: bool = False,
 ) -> int | None:
-    _validate_plain_basename(name, field_name=description)
-    try:
-        fd = os.open(
-            name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-            dir_fd=dir_fd,
-        )
-    except FileNotFoundError as exc:
-        if allow_missing:
-            return None
-        raise ReviewError(f"Missing {description}: {name}") from exc
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
-        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
-
-    try:
-        st = os.fstat(fd)
-    except Exception:
-        os.close(fd)
-        raise
-    if not stat.S_ISREG(st.st_mode):
-        os.close(fd)
-        raise ReviewError(f"Expected regular file at {description}: {name}")
-    return fd
+    opened = _open_regular_nofollow(
+        dir_fd,
+        name,
+        flags=os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        description=description,
+        allow_missing=allow_missing,
+    )
+    return None if opened is None else opened[0]
 
 
 def _read_fd_text(fd: int, *, errors: str = "strict") -> str:
@@ -1610,34 +1639,16 @@ def _release_lock_fds(fds: list[int]) -> None:
 
 def _open_regular_writable_nofollow(dir_fd: int, name: str, *, description: str) -> int:
     """Create/open a 0o600 regular file for writing under dir_fd without following symlinks."""
-    _validate_plain_basename(name, field_name=description)
-    try:
-        fd = os.open(
-            name,
-            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-            0o600,
-            dir_fd=dir_fd,
-        )
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
-        if exc.errno in (errno.EISDIR, errno.ENXIO):
-            raise ReviewError(f"Expected regular file at {description}: {name}") from exc
-        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ReviewError(f"Expected regular file at {description}: {name}")
-        os.fchmod(fd, 0o600)
-        os.ftruncate(fd, 0)
-    except ReviewError:
-        os.close(fd)
-        raise
-    except OSError as exc:
-        os.close(fd)
-        raise ReviewError(f"Failed to prepare {description} {name!r}: {exc}") from exc
-    return fd
+    opened = _open_regular_nofollow(
+        dir_fd,
+        name,
+        flags=os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        description=description,
+        tighten_mode=True,
+        truncate=True,
+    )
+    assert opened is not None
+    return opened[0]
 
 
 def _ensure_private_root_fd(root: Path) -> int:
@@ -1711,29 +1722,17 @@ def _ensure_writable_layout_fd(root: Path) -> int:
 @contextmanager
 def _exclusive_archive_lock(root_fd: int) -> Iterator[None]:
     """Acquire exclusive flock on archive .lock without following symlinks or blocking on FIFOs."""
-    try:
-        lock_fd = os.open(
-            ".lock",
-            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-            0o600,
-            dir_fd=root_fd,
-        )
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ReviewError("Refusing unexpected symlink at archive .lock: .lock") from exc
-        if exc.errno == errno.EISDIR:
-            raise ReviewError("Expected regular file at archive .lock: .lock") from exc
-        raise ReviewError(f"Failed to open archive .lock: {exc}") from exc
-
+    opened = _open_regular_nofollow(
+        root_fd,
+        ".lock",
+        flags=os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        description="archive .lock",
+        tighten_mode=True,
+    )
+    assert opened is not None
+    lock_fd, _ = opened
     try:
         try:
-            st = os.fstat(lock_fd)
-        except OSError as exc:
-            raise ReviewError(f"Failed to stat archive .lock: {exc}") from exc
-        if not stat.S_ISREG(st.st_mode):
-            raise ReviewError("Expected regular file at archive .lock: .lock")
-        try:
-            os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
         except OSError as exc:
             raise ReviewError(f"Failed to lock archive .lock: {exc}") from exc
@@ -1789,7 +1788,7 @@ def _atomic_write_bytes_nofollow(
         raise ReviewError(f"Failed to inspect {description} {name!r}: {exc}") from exc
     else:
         if stat.S_ISLNK(st.st_mode):
-            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}")
+            raise _UnexpectedSymlinkError(f"Refusing unexpected symlink at {description}: {name}")
         if not stat.S_ISREG(st.st_mode):
             raise ReviewError(f"Expected regular file at {description}: {name}")
 
@@ -1926,25 +1925,16 @@ def _build_index_summary(meta: Mapping[str, Any]) -> dict[str, Any]:
 
 def _append_index_entry_nofollow(root_fd: int, summary: Mapping[str, Any]) -> None:
     """Append one JSONL entry to index.jsonl under an already-held exclusive archive .lock."""
+    opened = _open_regular_nofollow(
+        root_fd,
+        "index.jsonl",
+        flags=os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        description="archive index.jsonl",
+        tighten_mode=True,
+    )
+    assert opened is not None
+    fd, st = opened
     try:
-        fd = os.open(
-            "index.jsonl",
-            os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-            0o600,
-            dir_fd=root_fd,
-        )
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ReviewError("Refusing unexpected symlink at archive index.jsonl: index.jsonl") from exc
-        if exc.errno in (errno.EISDIR, errno.ENXIO):
-            raise ReviewError("Expected regular file at archive index.jsonl: index.jsonl") from exc
-        raise ReviewError(f"Failed to open archive index.jsonl: {exc}") from exc
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ReviewError("Expected regular file at archive index.jsonl: index.jsonl")
-        os.fchmod(fd, 0o600)
         prefix = b""
         if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
             prefix = b"\n"
@@ -1995,43 +1985,33 @@ def _try_lock_file_nonblocking(
     *,
     create: bool,
     description: str,
-) -> tuple[str, int | None]:
+) -> tuple[Literal["missing", "locked", "acquired"], int | None]:
     """Try non-blocking LOCK_EX on locks/<lock_name> without following symlinks or FIFOs."""
-    _validate_plain_basename(lock_name, field_name=description)
     flags = (
         (os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         if create
         else (os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     )
-    try:
-        fd = os.open(lock_name, flags, 0o600, dir_fd=locks_fd)
-    except FileNotFoundError:
+    opened = _open_regular_nofollow(
+        locks_fd,
+        lock_name,
+        flags=flags,
+        description=description,
+        allow_missing=not create,
+        tighten_mode=create,
+    )
+    if opened is None:
         return "missing", None
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ReviewError(f"Refusing unexpected symlink at {description}: {lock_name}") from exc
-        if exc.errno in (errno.EISDIR, errno.ENXIO):
-            raise ReviewError(f"Expected regular file at {description}: {lock_name}") from exc
-        raise ReviewError(f"Failed to open {description} {lock_name!r}: {exc}") from exc
-
+    fd, _ = opened
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ReviewError(f"Expected regular file at {description}: {lock_name}")
-        if create:
-            os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return "locked", None
-        return "acquired", fd
-    except ReviewError:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
         os.close(fd)
-        raise
+        return "locked", None
     except OSError as exc:
         os.close(fd)
         raise ReviewError(f"Failed to lock {description} {lock_name!r}: {exc}") from exc
+    return "acquired", fd
 
 
 def _empty_dir_fd(dir_fd: int) -> None:
@@ -2039,11 +2019,21 @@ def _empty_dir_fd(dir_fd: int) -> None:
     for child in os.listdir(dir_fd):
         st = os.lstat(child, dir_fd=dir_fd)
         if stat.S_ISDIR(st.st_mode):
-            sub_fd = os.open(
-                child,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=dir_fd,
-            )
+            try:
+                sub_fd = os.open(
+                    child,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                def _is_child_symlink(name: str = child) -> bool:
+                    return _is_symlink_entry(dir_fd, name)
+
+                raise _classify_dir_open_error(
+                    exc,
+                    is_symlink_fn=_is_child_symlink,
+                    description=f"run subdirectory: {child}",
+                ) from exc
             try:
                 _empty_dir_fd(sub_fd)
             finally:
@@ -2090,6 +2080,7 @@ def _list_surviving_index_summaries(runs_fd: int) -> list[dict[str, Any]]:
                 meta,
                 expected_run_id=entry_name,
                 require_reviewers_key=True,
+                validate_session_ids=True,
             )
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReviewError):
             continue
@@ -2494,7 +2485,7 @@ class ActiveRun:
                         f"Failed to inspect response_file {resp_file!r} in {self._run_id}: {exc}"
                     ) from exc
                 if stat.S_ISLNK(st.st_mode):
-                    raise ReviewError(
+                    raise _UnexpectedSymlinkError(
                         f"Refusing unexpected symlink at response_file {resp_file!r} in {self._run_id}: {resp_file}"
                     )
                 if not stat.S_ISREG(st.st_mode):
@@ -2502,16 +2493,16 @@ class ActiveRun:
                         f"Expected regular file at response_file {resp_file!r} in {self._run_id}: {resp_file}"
                     )
 
-            _atomic_write_json_nofollow(
-                run_fd,
-                "meta.json",
-                meta_copy,
-                description=f"meta.json in {self._run_id}",
-            )
-            self._committed = True
-
             summary = _build_index_summary(meta_copy)
+            # Persist meta.json inside the archive .lock so prune() never observes meta.json before index append.
             with _exclusive_archive_lock(root_fd):
+                _atomic_write_json_nofollow(
+                    run_fd,
+                    "meta.json",
+                    meta_copy,
+                    description=f"meta.json in {self._run_id}",
+                )
+                self._committed = True
                 _append_index_entry_nofollow(root_fd, summary)
                 if update_latest:
                     _update_latest_symlink_nofollow(root_fd, self._run_id)
@@ -2523,6 +2514,56 @@ class ActiveRun:
                 meta=meta_copy,
                 responses=responses,
             )
+
+
+@dataclass
+class _PruneState:
+    """Mutable file descriptor and outcome state scoped to a single ReviewArchive.prune call."""
+
+    root_fd: int
+    cutoff: float
+    result: dict[str, list[str]]
+    latest_run_id: str | None = None
+    runs_fd: int | None = None
+    locks_fd: int | None = None
+
+    def close(self) -> None:
+        for fd in (self.locks_fd, self.runs_fd, self.root_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.locks_fd = None
+        self.runs_fd = None
+
+
+def _reconcile_index_under_lock(state: _PruneState) -> None:
+    """Rebuild derived index.jsonl from authoritative surviving meta.json files when needed."""
+    existing_raw = _read_text_nofollow(
+        state.root_fd,
+        "index.jsonl",
+        description="archive index.jsonl",
+        allow_missing=True,
+        errors="replace",
+    )
+    surviving = _list_surviving_index_summaries(state.runs_fd) if state.runs_fd is not None else []
+    expected_raw = (
+        "\n".join(json.dumps(s, ensure_ascii=False) for s in surviving) + "\n"
+        if surviving
+        else ""
+    )
+    if (
+        state.result["deleted"]
+        or (existing_raw is not None and existing_raw != expected_raw)
+        or (existing_raw is None and surviving)
+    ):
+        _atomic_write_bytes_nofollow(
+            state.root_fd,
+            "index.jsonl",
+            expected_raw.encode("utf-8"),
+            description="archive index.jsonl",
+        )
 
 
 class ReviewArchive(ReadOnlyArchive):
@@ -2632,37 +2673,46 @@ class ReviewArchive(ReadOnlyArchive):
                     continue
 
                 lock_name = f"run-{candidate_id}.lock"
+                tmp_lock_name = f".tmp.{lock_name}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+                cand_lock_fd: int | None = None
+                tmp_unlinked = False
+                linked = False
                 try:
                     cand_lock_fd = os.open(
-                        lock_name,
+                        tmp_lock_name,
                         os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
                         0o600,
                         dir_fd=locks_fd,
                     )
-                except FileExistsError:
-                    continue
-                except OSError as exc:
-                    raise ReviewError(f"Failed to create run lock {lock_name}: {exc}") from exc
-
-                try:
                     os.fchmod(cand_lock_fd, 0o600)
                     fcntl.flock(cand_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # Publish lock_name already locked and marked non-owned until exclusive mkdir succeeds.
+                    _write_all_fd(cand_lock_fd, _COLLISION_LOCK_MARKER)
+                    os.fsync(cand_lock_fd)
+                    os.link(tmp_lock_name, lock_name, src_dir_fd=locks_fd, dst_dir_fd=locks_fd)
+                    linked = True
+                    os.unlink(tmp_lock_name, dir_fd=locks_fd)
+                    tmp_unlinked = True
+                except FileExistsError:
+                    continue
                 except BlockingIOError:
-                    os.close(cand_lock_fd)
                     continue
                 except OSError as exc:
-                    os.close(cand_lock_fd)
-                    raise ReviewError(f"Failed to lock {lock_name}: {exc}") from exc
+                    raise ReviewError(f"Failed to prepare run lock {lock_name}: {exc}") from exc
+                finally:
+                    if not tmp_unlinked:
+                        try:
+                            os.unlink(tmp_lock_name, dir_fd=locks_fd)
+                        except OSError:
+                            pass
+                    if not linked and cand_lock_fd is not None:
+                        _release_lock_fds([cand_lock_fd])
+                        cand_lock_fd = None
+                assert cand_lock_fd is not None
 
                 try:
                     os.mkdir(candidate_id, 0o700, dir_fd=runs_fd)
                 except FileExistsError:
-                    # Mark TOCTOU collision before releasing so prune never treats an unrelated dir as ours.
-                    try:
-                        _write_all_fd(cand_lock_fd, _COLLISION_LOCK_MARKER)
-                        os.fsync(cand_lock_fd)
-                    except OSError:
-                        pass
                     _release_lock_fds([cand_lock_fd])
                     continue
                 except OSError as exc:
@@ -2671,6 +2721,8 @@ class ReviewArchive(ReadOnlyArchive):
 
                 cand_run_fd: int | None = None
                 try:
+                    os.ftruncate(cand_lock_fd, 0)
+                    os.fsync(cand_lock_fd)
                     cand_run_fd = _open_dir_nofollow(
                         runs_fd,
                         candidate_id,
@@ -2679,13 +2731,15 @@ class ReviewArchive(ReadOnlyArchive):
                     )
                     assert cand_run_fd is not None
                     os.fchmod(cand_run_fd, 0o700)
-                except BaseException:
+                except BaseException as exc:
                     if cand_run_fd is not None:
                         try:
                             os.close(cand_run_fd)
                         except OSError:
                             pass
                     _release_lock_fds([cand_lock_fd])
+                    if isinstance(exc, OSError):
+                        raise ReviewError(f"Failed to finalize run lock {lock_name}: {exc}") from exc
                     raise
 
                 active = ActiveRun(
@@ -2740,47 +2794,52 @@ class ReviewArchive(ReadOnlyArchive):
 
     def _collect_run_locks_for_prune(
         self,
-        *,
-        root_fd: int,
+        state: _PruneState,
         run_fd: int,
-        locks_fd: int | None,
         entry_name: str,
         held_fds: list[int],
-    ) -> tuple[bool, str | None, int | None]:
+    ) -> tuple[bool, bool]:
         """Acquire non-blocking run/session locks for one expired run directory.
 
-        Returns (expect_meta_absent, skip_bucket_or_None, updated_locks_fd).
+        Returns (proceed_to_reverify, expect_meta_absent).
         """
         try:
             meta_lst = os.lstat("meta.json", dir_fd=run_fd)
         except FileNotFoundError:
-            if locks_fd is None:
-                return False, "skipped_unrecognized", locks_fd
+            if state.locks_fd is None:
+                state.result["skipped_unrecognized"].append(entry_name)
+                return False, False
             status, rfd = _try_lock_file_nonblocking(
-                locks_fd,
+                state.locks_fd,
                 f"run-{entry_name}.lock",
                 create=False,
                 description=f"run lock for {entry_name}",
             )
             if status == "missing":
-                return False, "skipped_unrecognized", locks_fd
+                state.result["skipped_unrecognized"].append(entry_name)
+                return False, False
             if status == "locked":
-                return False, "skipped_locked", locks_fd
+                state.result["skipped_locked"].append(entry_name)
+                return False, False
             assert rfd is not None
             held_fds.append(rfd)
             try:
                 if os.pread(rfd, 32, 0) == _COLLISION_LOCK_MARKER:
-                    return False, "skipped_unrecognized", locks_fd
+                    state.result["skipped_unrecognized"].append(entry_name)
+                    return False, False
             except OSError:
-                return False, "skipped_unrecognized", locks_fd
-            return True, None, locks_fd
+                state.result["skipped_unrecognized"].append(entry_name)
+                return False, False
+            return True, True
         except OSError:
-            return False, "skipped_corrupt", locks_fd
+            state.result["skipped_corrupt"].append(entry_name)
+            return False, False
 
         if stat.S_ISLNK(meta_lst.st_mode):
-            raise ReviewError(f"Refusing unexpected symlink at meta.json in {entry_name}: meta.json")
+            raise _UnexpectedSymlinkError(f"Refusing unexpected symlink at meta.json in {entry_name}: meta.json")
         if not stat.S_ISREG(meta_lst.st_mode):
-            return False, "skipped_corrupt", locks_fd
+            state.result["skipped_corrupt"].append(entry_name)
+            return False, False
 
         try:
             meta_fd = _open_regular_readonly_nofollow(
@@ -2798,13 +2857,14 @@ class ReviewArchive(ReadOnlyArchive):
                 require_reviewers_key=True,
                 validate_session_ids=True,
             )
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReviewError) as exc:
-            if isinstance(exc, ReviewError) and "symlink" in str(exc).lower():
-                raise
-            return False, "skipped_corrupt", locks_fd
+        except _UnexpectedSymlinkError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ReviewError):
+            state.result["skipped_corrupt"].append(entry_name)
+            return False, False
 
-        if locks_fd is None:
-            locks_fd = _ensure_private_subdir_fd(root_fd, "locks", description="archive locks directory")
+        if state.locks_fd is None:
+            state.locks_fd = _ensure_private_subdir_fd(state.root_fd, "locks", description="archive locks directory")
 
         session_locks = sorted(
             {
@@ -2815,58 +2875,50 @@ class ReviewArchive(ReadOnlyArchive):
         )
         for lock_name in (f"run-{entry_name}.lock", *session_locks):
             status, lfd = _try_lock_file_nonblocking(
-                locks_fd,
+                state.locks_fd,
                 lock_name,
                 create=True,
                 description=f"lock {lock_name}",
             )
             if status == "locked":
-                return False, "skipped_locked", locks_fd
+                state.result["skipped_locked"].append(entry_name)
+                return False, False
             assert lfd is not None
             held_fds.append(lfd)
-        return False, None, locks_fd
+        return True, False
 
-    def _prune_single_run(
-        self,
-        *,
-        root_fd: int,
-        runs_fd: int,
-        locks_fd: int | None,
-        entry_name: str,
-        latest_run_id: str | None,
-        cutoff: float,
-        result: dict[str, list[str]],
-    ) -> int | None:
+    def _prune_single_run(self, state: _PruneState, entry_name: str) -> None:
         """Inspect, lock, re-verify, and delete one candidate entry under runs/."""
+        assert state.runs_fd is not None
         try:
-            initial_st = os.lstat(entry_name, dir_fd=runs_fd)
+            initial_st = os.lstat(entry_name, dir_fd=state.runs_fd)
         except FileNotFoundError:
-            return locks_fd
+            return
         except OSError as exc:
             raise ReviewError(f"Failed to inspect entry {entry_name!r} in runs/: {exc}") from exc
 
         if stat.S_ISLNK(initial_st.st_mode):
-            raise ReviewError(f"Refusing unexpected symlink at run directory: {entry_name}")
+            raise _UnexpectedSymlinkError(f"Refusing unexpected symlink at run directory: {entry_name}")
         if not stat.S_ISDIR(initial_st.st_mode):
-            result["skipped_unrecognized"].append(entry_name)
-            return locks_fd
-        if latest_run_id is not None and entry_name == latest_run_id:
-            result["skipped_latest"].append(entry_name)
-            return locks_fd
-        if initial_st.st_mtime > cutoff:
-            return locks_fd
+            state.result["skipped_unrecognized"].append(entry_name)
+            return
+        if state.latest_run_id is not None and entry_name == state.latest_run_id:
+            state.result["skipped_latest"].append(entry_name)
+            return
+        if initial_st.st_mtime > state.cutoff:
+            return
         if not RUN_ID_RE.fullmatch(entry_name):
-            result["skipped_unrecognized"].append(entry_name)
-            return locks_fd
+            state.result["skipped_unrecognized"].append(entry_name)
+            return
 
         run_fd = _open_dir_nofollow(
-            runs_fd,
+            state.runs_fd,
             entry_name,
             description=f"run directory {entry_name}",
             allow_missing=True,
         )
         if run_fd is None:
-            return locks_fd
+            return
 
         held_fds: list[int] = []
         try:
@@ -2875,33 +2927,31 @@ class ReviewArchive(ReadOnlyArchive):
             except OSError as exc:
                 raise ReviewError(f"Failed to stat run directory {entry_name}: {exc}") from exc
             pinned_dev_ino = (run_fd_st.st_dev, run_fd_st.st_ino)
-            if pinned_dev_ino != (initial_st.st_dev, initial_st.st_ino) or run_fd_st.st_mtime > cutoff:
-                return locks_fd
+            if pinned_dev_ino != (initial_st.st_dev, initial_st.st_ino) or run_fd_st.st_mtime > state.cutoff:
+                return
 
-            expect_meta_absent, skip_bucket, locks_fd = self._collect_run_locks_for_prune(
-                root_fd=root_fd,
-                run_fd=run_fd,
-                locks_fd=locks_fd,
-                entry_name=entry_name,
-                held_fds=held_fds,
+            proceed, expect_meta_absent = self._collect_run_locks_for_prune(
+                state,
+                run_fd,
+                entry_name,
+                held_fds,
             )
-            if skip_bucket is not None:
-                result[skip_bucket].append(entry_name)
-                return locks_fd
+            if not proceed:
+                return
 
             # Re-verify latest, (st_dev, st_ino), mtime, and meta.json state under held locks.
-            if self._resolve_latest_target_run_id(root_fd, allow_missing=True) == entry_name:
-                result["skipped_latest"].append(entry_name)
-                return locks_fd
+            if self._resolve_latest_target_run_id(state.root_fd, allow_missing=True) == entry_name:
+                state.result["skipped_latest"].append(entry_name)
+                return
 
             try:
-                cur_st = os.lstat(entry_name, dir_fd=runs_fd)
+                cur_st = os.lstat(entry_name, dir_fd=state.runs_fd)
             except FileNotFoundError:
-                return locks_fd
+                return
             except OSError as exc:
                 raise ReviewError(f"Failed to re-verify run directory {entry_name}: {exc}") from exc
             if stat.S_ISLNK(cur_st.st_mode):
-                raise ReviewError(f"Refusing unexpected symlink at run directory: {entry_name}")
+                raise _UnexpectedSymlinkError(f"Refusing unexpected symlink at run directory: {entry_name}")
 
             try:
                 cur_fd_st = os.fstat(run_fd)
@@ -2911,9 +2961,9 @@ class ReviewArchive(ReadOnlyArchive):
                 cur_fd_st.st_dev,
                 cur_fd_st.st_ino,
             ) != pinned_dev_ino:
-                return locks_fd
-            if cur_st.st_mtime > cutoff or cur_fd_st.st_mtime > cutoff:
-                return locks_fd
+                return
+            if cur_st.st_mtime > state.cutoff or cur_fd_st.st_mtime > state.cutoff:
+                return
 
             if expect_meta_absent:
                 try:
@@ -2921,15 +2971,15 @@ class ReviewArchive(ReadOnlyArchive):
                 except FileNotFoundError:
                     pass
                 else:
-                    result["skipped_locked"].append(entry_name)
-                    return locks_fd
+                    state.result["skipped_locked"].append(entry_name)
+                    return
 
             try:
                 _empty_dir_fd(run_fd)
                 os.close(run_fd)
                 run_fd = None
                 try:
-                    final_st = os.lstat(entry_name, dir_fd=runs_fd)
+                    final_st = os.lstat(entry_name, dir_fd=state.runs_fd)
                 except FileNotFoundError:
                     final_st = None
                 if (
@@ -2938,11 +2988,10 @@ class ReviewArchive(ReadOnlyArchive):
                     and stat.S_ISDIR(final_st.st_mode)
                     and (final_st.st_dev, final_st.st_ino) == pinned_dev_ino
                 ):
-                    os.rmdir(entry_name, dir_fd=runs_fd)
-                    result["deleted"].append(entry_name)
+                    os.rmdir(entry_name, dir_fd=state.runs_fd)
+                    state.result["deleted"].append(entry_name)
             except OSError as exc:
                 raise ReviewError(f"Failed to remove expired run directory {entry_name}: {exc}") from exc
-            return locks_fd
         finally:
             _release_lock_fds(held_fds)
             if run_fd is not None:
@@ -2950,35 +2999,6 @@ class ReviewArchive(ReadOnlyArchive):
                     os.close(run_fd)
                 except OSError:
                     pass
-
-    def _reconcile_index_under_lock(
-        self,
-        root_fd: int,
-        runs_fd: int | None,
-        *,
-        deleted: list[str],
-    ) -> None:
-        """Rebuild derived index.jsonl from authoritative surviving meta.json files when needed."""
-        existing_raw = _read_text_nofollow(
-            root_fd,
-            "index.jsonl",
-            description="archive index.jsonl",
-            allow_missing=True,
-            errors="replace",
-        )
-        surviving = _list_surviving_index_summaries(runs_fd) if runs_fd is not None else []
-        expected_raw = (
-            "\n".join(json.dumps(s, ensure_ascii=False) for s in surviving) + "\n"
-            if surviving
-            else ""
-        )
-        if deleted or (existing_raw is not None and existing_raw != expected_raw) or (existing_raw is None and surviving):
-            _atomic_write_bytes_nofollow(
-                root_fd,
-                "index.jsonl",
-                expected_raw.encode("utf-8"),
-                description="archive index.jsonl",
-            )
 
     def prune(self, keep_days: int) -> dict[str, list[str]]:
         """Fail-closed prune under a single .lock, reconciling index.jsonl from meta.json.
@@ -3002,47 +3022,36 @@ class ReviewArchive(ReadOnlyArchive):
         if root_fd is None:
             return result
 
-        runs_fd: int | None = None
-        locks_fd: int | None = None
+        state = _PruneState(
+            root_fd=root_fd,
+            cutoff=time.time() - (keep_days * 86400),
+            result=result,
+        )
         try:
-            if not self._validate_prune_root(root_fd):
-                return result
+            if not self._validate_prune_root(state.root_fd):
+                return state.result
 
-            cutoff = time.time() - (keep_days * 86400)
-            with _exclusive_archive_lock(root_fd):
-                latest_run_id = self._resolve_latest_target_run_id(root_fd, allow_missing=True)
-                runs_fd = _open_dir_nofollow(
-                    root_fd,
+            with _exclusive_archive_lock(state.root_fd):
+                state.latest_run_id = self._resolve_latest_target_run_id(state.root_fd, allow_missing=True)
+                state.runs_fd = _open_dir_nofollow(
+                    state.root_fd,
                     "runs",
                     description="archive runs directory",
                     allow_missing=True,
                 )
-                locks_fd = _open_dir_nofollow(
-                    root_fd,
+                state.locks_fd = _open_dir_nofollow(
+                    state.root_fd,
                     "locks",
                     description="archive locks directory",
                     allow_missing=True,
                 )
-                if runs_fd is not None:
-                    for entry_name in sorted(os.listdir(runs_fd)):
-                        locks_fd = self._prune_single_run(
-                            root_fd=root_fd,
-                            runs_fd=runs_fd,
-                            locks_fd=locks_fd,
-                            entry_name=entry_name,
-                            latest_run_id=latest_run_id,
-                            cutoff=cutoff,
-                            result=result,
-                        )
-                self._reconcile_index_under_lock(root_fd, runs_fd, deleted=result["deleted"])
-            return result
+                if state.runs_fd is not None:
+                    for entry_name in sorted(os.listdir(state.runs_fd)):
+                        self._prune_single_run(state, entry_name)
+                _reconcile_index_under_lock(state)
+            return state.result
         finally:
-            for fd in (locks_fd, runs_fd, root_fd):
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            state.close()
 
 
 # ---------------------------------------------------------------------------

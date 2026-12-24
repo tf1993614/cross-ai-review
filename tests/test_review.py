@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import errno
 import fcntl
+import hashlib
 import importlib.util
 import io
 import itertools
@@ -938,7 +940,7 @@ time.sleep(5)
             self.assertEqual([e["run_id"] for e in entries], [latest_run.name, old2.name, old1.name])
 
             # Lock old2 in another process during prune
-            lock_s2 = locks_dir / review._session_lock_filename("codex", "s2")
+            lock_s2 = locks_dir / _adr0002_session_lock_name("codex", "s2")
             holder = _spawn_lock_holder(self, lock_s2, "EX", allow_create=True)
             try:
                 res = review.ReviewArchive.open(work, cache).prune(keep_days=0)
@@ -951,12 +953,7 @@ time.sleep(5)
                 self.assertTrue(old2.exists())
                 self.assertTrue(latest_run.exists())
             finally:
-                assert holder.stdin is not None
-                holder.stdin.write("RELEASE\n")
-                holder.stdin.flush()
-                holder.stdin.close()
-                holder.wait(timeout=5)
-                _cleanup_child_process(holder)
+                _release_lock_holder(self, holder)
     def test_installer_idempotency_refusals_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_home = Path(td)
@@ -1359,6 +1356,77 @@ def _cleanup_child_process(proc: subprocess.Popen[str]) -> None:
     for stream in (proc.stdin, proc.stdout, proc.stderr):
         if stream is not None and not stream.closed:
             stream.close()
+
+
+def _fail_on_child_error(
+    test_case: unittest.TestCase,
+    proc: subprocess.Popen[str],
+    context_msg: str,
+) -> None:
+    """Terminate child if needed, drain pipes before closing, and fail with stderr."""
+    if proc.poll() is None:
+        proc.kill()
+    _, stderr_out = proc.communicate(timeout=5)
+    _cleanup_child_process(proc)
+    test_case.fail(f"{context_msg}: {stderr_out}")
+
+
+def _release_lock_holder(test_case: unittest.TestCase, proc: subprocess.Popen[str]) -> None:
+    """Signal a lock-holder subprocess to release its lock and exit cleanly."""
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.write("RELEASE\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+        test_case.assertEqual(proc.wait(timeout=5), 0)
+    finally:
+        _cleanup_child_process(proc)
+
+
+def _assert_lock_unlocked(test_case: unittest.TestCase, lock_path: Path) -> None:
+    """Verify lock_path still exists (ADR-0002) and is unlocked for exclusive flock."""
+    test_case.assertTrue(lock_path.is_file(), f"Expected persistent lock file: {lock_path}")
+    fd = os.open(lock_path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _adr0002_session_lock_name(reviewer: str, session_id: str) -> str:
+    """Independently derive ADR-0002 <reviewer>-<sha16>.lock filename for tests."""
+    digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+    return f"{reviewer}-{digest}.lock"
+
+
+def _run_cli_prune_json(
+    test_case: unittest.TestCase,
+    work: Path,
+    cache: Path,
+    *,
+    keep_days: int = 0,
+) -> dict[str, Any]:
+    """Run review.py --prune --json in a subprocess and return parsed JSON output."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REVIEW_PY),
+            "--prune",
+            "--keep-days",
+            str(keep_days),
+            "--cwd",
+            str(work),
+            "--cache-dir",
+            str(cache),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    test_case.assertEqual(proc.returncode, 0, proc.stderr)
+    return json.loads(proc.stdout)
 
 
 def _spawn_lock_holder(
@@ -2560,13 +2628,7 @@ class ActiveRunTests(unittest.TestCase):
                     self.assertEqual(rfh.read(), b'{"type":"turn.completed"}\n')
 
             # Lock file persists (ADR-0002) and is unlocked after __exit__
-            self.assertTrue(run_lock_path.is_file())
-            probe_fd = os.open(run_lock_path, os.O_RDONLY)
-            try:
-                fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(probe_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(probe_fd)
+            _assert_lock_unlocked(self, run_lock_path)
 
             # Re-entering or mutating/committing after __exit__ fails clearly
             with self.assertRaises(review.ReviewError) as ctx_enter:
@@ -2848,17 +2910,57 @@ class ActiveRunTests(unittest.TestCase):
                 try:
                     worker.start()
                     self.assertFalse(done.wait(timeout=0.15), "commit() updated index/latest while LOCK_EX held on .lock")
-                    assert lock_holder.stdin is not None
-                    lock_holder.stdin.write("RELEASE\n")
-                    lock_holder.stdin.flush()
-                    lock_holder.stdin.close()
-                    self.assertEqual(lock_holder.wait(timeout=5), 0)
+                    # meta.json stays unwritten until commit() acquires .lock, avoiding duplicate index entries on prune
+                    self.assertFalse((active.run_dir / "meta.json").exists())
+                    _release_lock_holder(self, lock_holder)
                     self.assertTrue(done.wait(timeout=5), "commit() did not unblock after .lock release")
                     worker.join(timeout=5)
                 finally:
                     _cleanup_child_process(lock_holder)
 
                 self.assertEqual(commit_err, [])
+                self.assertTrue((active.run_dir / "meta.json").is_file())
+                listed_ids = [item["run_id"] for item in review.ReviewArchive.open_readonly(cache).list_runs()]
+                self.assertEqual(listed_ids.count(active.run_id), 1)
+
+            # Interleaving commit() with concurrent prune() never duplicates the run in index.jsonl
+            with archive.open_new_run() as active_dup:
+                active_dup.write_text("response-codex.md", VALID_FIVE_SECTION_REVIEW)
+                commit_meta = {
+                    "run_id": active_dup.run_id,
+                    "created_at": "2026-12-24T15:06:00+08:00",
+                    "cwd": str(work),
+                    "host": "agy",
+                    "mode": "plan",
+                    "parent_run_id": None,
+                    "reviewers": [{"name": "codex", "status": "ok", "resumable": False, "session_id": None, "response_file": "response-codex.md"}],
+                }
+                barrier = threading.Barrier(2)
+                race_errs: list[BaseException] = []
+
+                def _race_commit() -> None:
+                    try:
+                        barrier.wait(timeout=5)
+                        active_dup.commit(commit_meta, update_latest=False)
+                    except BaseException as exc:  # pragma: no cover
+                        race_errs.append(exc)
+
+                def _race_prune() -> None:
+                    try:
+                        barrier.wait(timeout=5)
+                        archive.prune(keep_days=30)
+                    except BaseException as exc:  # pragma: no cover
+                        race_errs.append(exc)
+
+                t1 = threading.Thread(target=_race_commit, daemon=True)
+                t2 = threading.Thread(target=_race_prune, daemon=True)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+                self.assertEqual(race_errs, [])
+                ids_after_race = [item["run_id"] for item in review.ReviewArchive.open_readonly(cache).list_runs()]
+                self.assertEqual(ids_after_race.count(active_dup.run_id), 1)
 
     def test_cli_fresh_and_resume_runs_protect_run_lock_and_conditional_latest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3138,9 +3240,27 @@ class ReviewArchivePruneTests(unittest.TestCase):
             crashed_lock = locks_dir / f"run-{id_crashed}.lock"
             crashed_lock.write_text("", encoding="utf-8")
 
-            (runs_dir / id_collision).mkdir()
+            # TOCTOU mkdir collision leaves collision-marked lock file and never treats foreign dir as owned
+            archive = review.ReviewArchive.open(work, cache)
+            real_mkdir = os.mkdir
+            coll_after = "20260101-000010-aaaaaa"
+
+            def _racing_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+                if path == id_collision and dir_fd is not None:
+                    real_mkdir(path, mode, dir_fd=dir_fd)
+                    raise FileExistsError(errno.EEXIST, "Simulated concurrent directory creation", path)
+                if dir_fd is not None:
+                    real_mkdir(path, mode, dir_fd=dir_fd)
+                else:
+                    real_mkdir(path, mode)
+
+            with mock.patch.object(review, "_new_run_id", side_effect=[id_collision, coll_after]):
+                with mock.patch("os.mkdir", side_effect=_racing_mkdir):
+                    with archive.open_new_run() as raced:
+                        self.assertEqual(raced.run_id, coll_after)
+                        os.utime(raced.run_dir, (fresh_mtime, fresh_mtime))
+            (runs_dir / id_collision / "foreign.txt").write_text("KEEP", encoding="utf-8")
             os.utime(runs_dir / id_collision, (old_mtime, old_mtime))
-            (locks_dir / f"run-{id_collision}.lock").write_bytes(review._COLLISION_LOCK_MARKER)
 
             (runs_dir / id_no_lock).mkdir()
             os.utime(runs_dir / id_no_lock, (old_mtime, old_mtime))
@@ -3153,7 +3273,7 @@ class ReviewArchivePruneTests(unittest.TestCase):
             unrec_file = runs_dir / "stray.txt"
             unrec_file.write_text("keep", encoding="utf-8")
 
-            # Corrupt metadata variants
+            # Corrupt metadata variants (including reviewer name containing "symlink" substring)
             corrupt_ids: list[str] = []
             corrupt_builders: list[Callable[[str], Any]] = [
                 lambda _cid: "{broken",
@@ -3161,10 +3281,11 @@ class ReviewArchivePruneTests(unittest.TestCase):
                 lambda _cid: _meta("20260101-000000-000000", []),
                 lambda cid: {"run_id": cid},
                 lambda cid: _meta(cid, [{"name": "../escape"}]),
+                lambda cid: _meta(cid, [{"name": "../symlink"}]),
                 lambda cid: _meta(cid, [{"name": "codex", "session_id": "bad\x00sid"}]),
             ]
-            for idx, build_payload in enumerate(corrupt_builders, start=10):
-                cid = f"20260101-0000{idx:02d}-00000{idx:x}"
+            for idx, build_payload in enumerate(corrupt_builders, start=11):
+                cid = f"20260101-0000{idx:02d}-0000{idx:02x}"
                 corrupt_ids.append(cid)
                 _write_run_meta(runs_dir / cid, build_payload(cid), mtime=old_mtime)
 
@@ -3186,19 +3307,14 @@ class ReviewArchivePruneTests(unittest.TestCase):
                 os.chmod(runs_dir / cid_unreadable / "meta.json", 0o000)
 
             held_run_lock_path = locks_dir / f"run-{id_held_run}.lock"
-            held_sess_lock_path = locks_dir / review._session_lock_filename("codex", "s-busy-sess")
+            held_sess_lock_path = locks_dir / _adr0002_session_lock_name("codex", "s-busy-sess")
             h1 = _spawn_lock_holder(self, held_run_lock_path, "EX", allow_create=True)
             h2 = _spawn_lock_holder(self, held_sess_lock_path, "EX", allow_create=True)
             try:
-                res = review.ReviewArchive.open(work, cache).prune(keep_days=0)
+                res = archive.prune(keep_days=0)
             finally:
                 for h in (h1, h2):
-                    if h.stdin is not None and not h.stdin.closed:
-                        h.stdin.write("RELEASE\n")
-                        h.stdin.flush()
-                        h.stdin.close()
-                    h.wait(timeout=5)
-                    _cleanup_child_process(h)
+                    _release_lock_holder(self, h)
                 if os.geteuid() != 0 and (runs_dir / cid_unreadable / "meta.json").exists():
                     os.chmod(runs_dir / cid_unreadable / "meta.json", 0o600)
 
@@ -3216,6 +3332,7 @@ class ReviewArchivePruneTests(unittest.TestCase):
                 self.assertFalse((runs_dir / gone).exists())
             for kept in (id_latest, id_unexpired, id_held_run, id_held_sess, id_collision, id_no_lock, *corrupt_ids):
                 self.assertTrue((runs_dir / kept).is_dir(), f"Expected kept run {kept}")
+            self.assertEqual((runs_dir / id_collision / "foreign.txt").read_text(encoding="utf-8"), "KEEP")
             self.assertTrue((unrec_dir / "note.txt").is_file())
             self.assertTrue(unrec_file.is_file())
 
@@ -3223,17 +3340,11 @@ class ReviewArchivePruneTests(unittest.TestCase):
             for preserved_lock in (
                 crashed_lock,
                 locks_dir / f"run-{id_old_ver}.lock",
-                locks_dir / review._session_lock_filename("codex", "s-old-ver"),
+                locks_dir / _adr0002_session_lock_name("codex", "s-old-ver"),
                 locks_dir / f"run-{id_held_sess}.lock",
-                locks_dir / review._session_lock_filename("claude", "s-free-partial"),
+                locks_dir / _adr0002_session_lock_name("claude", "s-free-partial"),
             ):
-                self.assertTrue(preserved_lock.is_file(), f"Lock missing: {preserved_lock}")
-                fd = os.open(preserved_lock, os.O_RDONLY)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+                _assert_lock_unlocked(self, preserved_lock)
 
             # Partial-lock unwind on symlink error for second lock
             id_sym_err = "20260101-000030-000030"
@@ -3250,21 +3361,15 @@ class ReviewArchivePruneTests(unittest.TestCase):
             )
             outside_lock = root / "outside_lock.txt"
             outside_lock.write_text("", encoding="utf-8")
-            os.symlink(outside_lock, locks_dir / review._session_lock_filename("codex", "s-unwind-sym"))
+            os.symlink(outside_lock, locks_dir / _adr0002_session_lock_name("codex", "s-unwind-sym"))
             with self.assertRaises(review.ReviewError) as ctx_sym_lock:
-                review.ReviewArchive.open(work, cache).prune(keep_days=0)
+                archive.prune(keep_days=0)
             self.assertIn("symlink", str(ctx_sym_lock.exception).lower())
             for unwound in (
                 locks_dir / f"run-{id_sym_err}.lock",
-                locks_dir / review._session_lock_filename("claude", "s-unwind-ok"),
+                locks_dir / _adr0002_session_lock_name("claude", "s-unwind-ok"),
             ):
-                self.assertTrue(unwound.is_file(), f"Expected partial lock created before unwind: {unwound}")
-                fd = os.open(unwound, os.O_RDONLY)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+                _assert_lock_unlocked(self, unwound)
 
     def test_prune_recovers_derived_index_from_authoritative_meta(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3294,8 +3399,20 @@ class ReviewArchivePruneTests(unittest.TestCase):
                     mtime=time.time() + 3600.0,
                 )
             _write_run_meta(runs_dir / corrupt_id, "{broken", mtime=time.time() + 3600.0)
+            corrupt_name_id = "20260104-000004-dddddd"
+            _write_run_meta(
+                runs_dir / corrupt_name_id,
+                {"run_id": corrupt_name_id, "reviewers": [{"name": "../symlink"}]},
+                mtime=time.time() + 3600.0,
+            )
+            corrupt_sid_id = "20260105-000005-eeeeee"
+            _write_run_meta(
+                runs_dir / corrupt_sid_id,
+                {"run_id": corrupt_sid_id, "reviewers": [{"name": "codex", "session_id": "bad\x00sid"}]},
+                mtime=time.time() + 3600.0,
+            )
 
-            # Case 1: deleted == [], index.jsonl missing -> rebuilt from authoritative meta.json
+            # Case 1: deleted == [], index.jsonl missing -> rebuilt from authoritative meta.json (excluding corrupt entries)
             res_missing = archive.prune(keep_days=30)
             self.assertEqual(res_missing["deleted"], [])
             listed = review.ReviewArchive.open_readonly(cache).list_runs()
@@ -3481,7 +3598,7 @@ class ReviewArchivePruneTests(unittest.TestCase):
                     elif case == "run_lock_symlink":
                         os.symlink(outside_file, c / "locks" / f"run-{archive_base_id}.lock")
                     elif case == "sess_lock_symlink":
-                        os.symlink(outside_file, c / "locks" / review._session_lock_filename("codex", "s1"))
+                        os.symlink(outside_file, c / "locks" / _adr0002_session_lock_name("codex", "s1"))
 
                     with self.assertRaises(review.ReviewError):
                         review.ReviewArchive.open(work, c).prune(keep_days=0)
@@ -3533,12 +3650,94 @@ class ReviewArchivePruneTests(unittest.TestCase):
                 self.assertIn("skipped_corrupt=1", out_txt)
                 self.assertIn("skipped_unrecognized=1", out_txt)
             finally:
-                assert holder.stdin is not None
-                holder.stdin.write("RELEASE\n")
-                holder.stdin.flush()
-                holder.stdin.close()
-                holder.wait(timeout=5)
-                _cleanup_child_process(holder)
+                _release_lock_holder(self, holder)
+
+    def test_prune_lazy_locks_dir_creation_and_empty_dir_symlink_race_do_not_leak_fds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            work.mkdir()
+            outside_dir = root / "outside_dir"
+            outside_dir.mkdir()
+            (outside_dir / "keep.txt").write_text("SAFE", encoding="utf-8")
+
+            # 1. Exception after lazy locks/ creation inside prune() closes locks_fd with zero fd leak
+            cache_leak = root / "cache_leak"
+            rid_leak = "20260101-000001-aaaaaa"
+            _write_run_meta(
+                cache_leak / "runs" / rid_leak,
+                {
+                    "run_id": rid_leak,
+                    "reviewers": [
+                        {"name": "claude", "status": "ok", "resumable": True, "session_id": "s-ok"},
+                        {"name": "codex", "status": "ok", "resumable": True, "session_id": "s-sym"},
+                    ],
+                },
+                mtime=1700000000.0,
+            )
+            outside_lock = root / "outside_lock"
+            outside_lock.write_text("", encoding="utf-8")
+            real_try_lock = review._try_lock_file_nonblocking
+            codex_lock = _adr0002_session_lock_name("codex", "s-sym")
+
+            def _plant_symlink_before_second_lock(
+                lfd: int,
+                lock_name: str,
+                *,
+                create: bool,
+                description: str,
+            ) -> tuple[str, int | None]:
+                if lock_name == codex_lock:
+                    os.symlink(outside_lock, cache_leak / "locks" / codex_lock)
+                return real_try_lock(lfd, lock_name, create=create, description=description)
+
+            open_fds_before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+            with mock.patch.object(review, "_try_lock_file_nonblocking", side_effect=_plant_symlink_before_second_lock):
+                with self.assertRaises(review.ReviewError) as ctx_leak:
+                    review.ReviewArchive.open(work, cache_leak).prune(keep_days=0)
+            self.assertIn("symlink", str(ctx_leak.exception).lower())
+            if open_fds_before is not None:
+                self.assertEqual(len(os.listdir("/proc/self/fd")), open_fds_before)
+
+            # 2. Subdirectory swapped to symlink between lstat and os.open in _empty_dir_fd raises symlink error
+            cache_sub = root / "cache_sub"
+            rid_sub = "20260101-000002-bbbbbb"
+            _write_run_meta(
+                cache_sub / "runs" / rid_sub,
+                {"run_id": rid_sub, "reviewers": []},
+                mtime=1700000000.0,
+            )
+            nested_dir = cache_sub / "runs" / rid_sub / "nested"
+            nested_dir.mkdir()
+            os.utime(cache_sub / "runs" / rid_sub, (1700000000.0, 1700000000.0))
+
+            real_os_open = os.open
+
+            def _swap_sub_to_symlink(
+                path: Any,
+                flags: int,
+                mode: int = 0o777,
+                *,
+                dir_fd: int | None = None,
+            ) -> int:
+                if (
+                    path == "nested"
+                    and dir_fd is not None
+                    and (flags & os.O_DIRECTORY)
+                    and not nested_dir.is_symlink()
+                    and nested_dir.is_dir()
+                ):
+                    os.rmdir(nested_dir)
+                    os.symlink(outside_dir, nested_dir)
+                if dir_fd is not None:
+                    return real_os_open(path, flags, mode, dir_fd=dir_fd)
+                return real_os_open(path, flags, mode)
+
+            with mock.patch("os.open", side_effect=_swap_sub_to_symlink):
+                with self.assertRaises(review.ReviewError) as ctx_sub:
+                    review.ReviewArchive.open(work, cache_sub).prune(keep_days=0)
+            self.assertIn("symlink", str(ctx_sub.exception).lower())
+            self.assertEqual((outside_dir / "keep.txt").read_text(encoding="utf-8"), "SAFE")
 
 
 class CrossProcessArchiveLockTests(unittest.TestCase):
@@ -3576,31 +3775,11 @@ with archive.open_new_run() as active:
                 assert child.stdout is not None and child.stdin is not None
                 ready = child.stdout.readline().strip()
                 if not ready.startswith("IN_FLIGHT:"):
-                    _cleanup_child_process(child)
-                    err = child.stderr.read() if child.stderr is not None else ""
-                    self.fail(f"Child failed to enter ActiveRun (got {ready!r}): {err}")
+                    _fail_on_child_error(self, child, f"Child failed to enter ActiveRun (got {ready!r})")
                 run_id = ready.split(":", 1)[1]
 
                 # While ActiveRun is in-flight, CLI --prune --keep-days 0 skips it as locked
-                p1 = subprocess.run(
-                    [
-                        sys.executable,
-                        str(REVIEW_PY),
-                        "--prune",
-                        "--keep-days",
-                        "0",
-                        "--cwd",
-                        str(work),
-                        "--cache-dir",
-                        str(cache),
-                        "--json",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(p1.returncode, 0, p1.stderr)
-                res1 = json.loads(p1.stdout)
+                res1 = _run_cli_prune_json(self, work, cache, keep_days=0)
                 self.assertEqual(res1["deleted"], [])
                 self.assertEqual(res1["skipped_locked"], [run_id])
                 self.assertTrue((cache / "runs" / run_id / "request.md").is_file())
@@ -3615,25 +3794,7 @@ with archive.open_new_run() as active:
             finally:
                 _cleanup_child_process(child)
 
-            p2 = subprocess.run(
-                [
-                    sys.executable,
-                    str(REVIEW_PY),
-                    "--prune",
-                    "--keep-days",
-                    "0",
-                    "--cwd",
-                    str(work),
-                    "--cache-dir",
-                    str(cache),
-                    "--json",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(p2.returncode, 0, p2.stderr)
-            res2 = json.loads(p2.stdout)
+            res2 = _run_cli_prune_json(self, work, cache, keep_days=0)
             self.assertEqual(res2["deleted"], [run_id])
             self.assertFalse((cache / "runs" / run_id).exists())
             self.assertTrue((cache / "locks" / f"run-{run_id}.lock").is_file())
@@ -3702,31 +3863,12 @@ print(json.dumps(payload), flush=True)
                 assert child.stdout is not None and child.stdin is not None
                 line1 = child.stdout.readline().strip()
                 if not line1.startswith("COMMITTED:"):
-                    _cleanup_child_process(child)
-                    err = child.stderr.read() if child.stderr is not None else ""
-                    self.fail(f"Child failed at commit stage (got {line1!r}): {err}")
+                    _fail_on_child_error(self, child, f"Child failed at commit stage (got {line1!r})")
                 run_id = line1.split(":", 1)[1]
 
                 # While ActiveRun still holds run-<id>.lock post-commit, --prune --keep-days 0 skips it
-                p1 = subprocess.run(
-                    [
-                        sys.executable,
-                        str(REVIEW_PY),
-                        "--prune",
-                        "--keep-days",
-                        "0",
-                        "--cwd",
-                        str(work),
-                        "--cache-dir",
-                        str(cache),
-                        "--json",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(p1.returncode, 0, p1.stderr)
-                self.assertEqual(json.loads(p1.stdout)["skipped_locked"], [run_id])
+                res1 = _run_cli_prune_json(self, work, cache, keep_days=0)
+                self.assertEqual(res1["skipped_locked"], [run_id])
                 self.assertFalse((cache / "latest").exists())
 
                 # Exit ActiveRun context -> run-<id>.lock released -> second --prune deletes directory from disk
@@ -3735,25 +3877,8 @@ print(json.dumps(payload), flush=True)
                 line2 = child.stdout.readline().strip()
                 self.assertEqual(line2, "RELEASED")
 
-                p2 = subprocess.run(
-                    [
-                        sys.executable,
-                        str(REVIEW_PY),
-                        "--prune",
-                        "--keep-days",
-                        "0",
-                        "--cwd",
-                        str(work),
-                        "--cache-dir",
-                        str(cache),
-                        "--json",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(p2.returncode, 0, p2.stderr)
-                self.assertEqual(json.loads(p2.stdout)["deleted"], [run_id])
+                res2 = _run_cli_prune_json(self, work, cache, keep_days=0)
+                self.assertEqual(res2["deleted"], [run_id])
                 self.assertFalse((cache / "runs" / run_id).exists())
 
                 # Materialized ArchivedRun still renders full JSON & Markdown reports after disk removal
@@ -3791,28 +3916,11 @@ print(json.dumps(payload), flush=True)
 
             sh_holder = _spawn_lock_holder(self, cache_a / ".lock", "SH")
             prune_done = threading.Event()
-            prune_out: list[subprocess.CompletedProcess[str]] = []
+            prune_out: list[dict[str, Any]] = []
 
             def _run_prune() -> None:
                 try:
-                    proc = subprocess.run(
-                        [
-                            sys.executable,
-                            str(REVIEW_PY),
-                            "--prune",
-                            "--keep-days",
-                            "0",
-                            "--cwd",
-                            str(work),
-                            "--cache-dir",
-                            str(cache_a),
-                            "--json",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    prune_out.append(proc)
+                    prune_out.append(_run_cli_prune_json(self, work, cache_a, keep_days=0))
                 finally:
                     prune_done.set()
 
@@ -3821,19 +3929,14 @@ print(json.dumps(payload), flush=True)
                 t_prune.start()
                 self.assertFalse(prune_done.wait(timeout=0.15), "--prune ran while LOCK_SH was held on .lock")
                 self.assertTrue((cache_a / "runs" / run_a / "response-codex.md").is_file())
-                assert sh_holder.stdin is not None
-                sh_holder.stdin.write("RELEASE\n")
-                sh_holder.stdin.flush()
-                sh_holder.stdin.close()
-                self.assertEqual(sh_holder.wait(timeout=5), 0)
+                _release_lock_holder(self, sh_holder)
                 self.assertTrue(prune_done.wait(timeout=5), "--prune did not finish after LOCK_SH release")
                 t_prune.join(timeout=5)
             finally:
                 _cleanup_child_process(sh_holder)
 
             self.assertEqual(len(prune_out), 1)
-            self.assertEqual(prune_out[0].returncode, 0, prune_out[0].stderr)
-            self.assertEqual(json.loads(prune_out[0].stdout)["deleted"], [run_a])
+            self.assertEqual(prune_out[0]["deleted"], [run_a])
 
             # 2. Held LOCK_EX on .lock blocks CLI --show until released
             cache_b = root / "cache_b"
@@ -3879,11 +3982,7 @@ print(json.dumps(payload), flush=True)
             try:
                 t_show.start()
                 self.assertFalse(show_done.wait(timeout=0.15), "--show ran while LOCK_EX was held on .lock")
-                assert ex_holder.stdin is not None
-                ex_holder.stdin.write("RELEASE\n")
-                ex_holder.stdin.flush()
-                ex_holder.stdin.close()
-                self.assertEqual(ex_holder.wait(timeout=5), 0)
+                _release_lock_holder(self, ex_holder)
                 self.assertTrue(show_done.wait(timeout=5), "--show did not finish after LOCK_EX release")
                 t_show.join(timeout=5)
             finally:
