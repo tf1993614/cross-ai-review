@@ -7,7 +7,7 @@ import argparse
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import errno
 import fcntl
@@ -465,10 +465,9 @@ class BaseAdapter:
     def format_prompt(self, assembled_prompt: str) -> str:
         return assembled_prompt
 
-    def validate_inputs(
+    def validate_preflight(
         self,
         *,
-        assembled_prompt: str,
         model: str | None,
         effort: str | None,
         profile: str | None,
@@ -479,6 +478,26 @@ class BaseAdapter:
             raise ReviewError(f"Unsupported --effort {effort!r} for {self.name}. Allowed: {allowed}")
         if profile and self.name != "codex":
             raise ReviewError(f"--profile is only supported for codex, not {self.name}.")
+
+    def validate_prompt(self, assembled_prompt: str) -> None:
+        return None
+
+    def validate_inputs(
+        self,
+        *,
+        assembled_prompt: str,
+        model: str | None,
+        effort: str | None,
+        profile: str | None,
+        isolated: bool,
+    ) -> None:
+        self.validate_preflight(
+            model=model,
+            effort=effort,
+            profile=profile,
+            isolated=isolated,
+        )
+        self.validate_prompt(assembled_prompt)
 
     def build_command(
         self,
@@ -748,17 +767,15 @@ class AgyAdapter(BaseAdapter):
             return assembled_prompt
         return f"{AGY_HEADLESS_TOOL_NOTE}{assembled_prompt}"
 
-    def validate_inputs(
+    def validate_preflight(
         self,
         *,
-        assembled_prompt: str,
         model: str | None,
         effort: str | None,
         profile: str | None,
         isolated: bool,
     ) -> None:
-        super().validate_inputs(
-            assembled_prompt=assembled_prompt,
+        super().validate_preflight(
             model=model,
             effort=effort,
             profile=profile,
@@ -768,6 +785,8 @@ class AgyAdapter(BaseAdapter):
             raise ReviewError(
                 "agy requires explicit --model when --effort is set (agy rejects empty --model with --effort)."
             )
+
+    def validate_prompt(self, assembled_prompt: str) -> None:
         final_prompt = self.format_prompt(assembled_prompt)
         prompt_bytes = len(final_prompt.encode("utf-8"))
         if prompt_bytes > AGY_MAX_PROMPT_BYTES:
@@ -1022,7 +1041,8 @@ def run_single_reviewer(
     is_resume: bool,
     cli_version: str,
     smoke_attested: bool,
-) -> dict[str, Any]:
+    cancel_event: threading.Event | None = None,
+) -> "ReviewerOutcome":
     """Execute one backend CLI safely with independent stdin/stdout/stderr files and pgid cleanup."""
     raw_ext = "jsonl" if reviewer == "codex" else "json"
     raw_name = f"raw-{reviewer}.{raw_ext}"
@@ -1033,30 +1053,37 @@ def run_single_reviewer(
     stderr_path = active_run.artifact_path(stderr_name)
     out_msg_path = active_run.artifact_path(out_msg_name)
 
-    def _failure_outcome(err_msg: str, exit_code: int, *, duration_sec: float) -> dict[str, Any]:
-        return {
-            "name": reviewer,
-            "status": "error",
-            "execution_ok": False,
-            "review_valid": "invalid",
-            "repo_verification": "unverified",
-            "resumable": False,
-            "validity_warnings": [err_msg],
-            "requested_model": model,
-            "actual_model": None,
-            "profile": profile,
-            "effort": effort,
-            "isolated": isolated if reviewer == "claude" else None,
-            "cli_version": cli_version,
-            "smoke_attested": smoke_attested,
-            "session_id": None,
-            "duration_sec": duration_sec,
-            "exit_code": exit_code,
-            "response_file": None,
-            "raw_file": raw_name,
-            "stderr_file": stderr_name,
-            "error": err_msg,
-        }
+    def _is_cancelled() -> bool:
+        return _INTERRUPTED.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _failure_outcome(err_msg: str, exit_code: int, *, duration_sec: float) -> "ReviewerOutcome":
+        return ReviewerOutcome(
+            name=reviewer,
+            status="error",
+            execution_ok=False,
+            review_valid="invalid",
+            repo_verification="unverified",
+            resumable=False,
+            validity_warnings=(err_msg,),
+            requested_model=model,
+            actual_model=None,
+            profile=profile,
+            effort=effort,
+            isolated=isolated if reviewer == "claude" else None,
+            cli_version=cli_version,
+            smoke_attested=smoke_attested,
+            session_id=None,
+            duration_sec=duration_sec,
+            exit_code=exit_code,
+            response_file=None,
+            raw_file=raw_name,
+            stderr_file=stderr_name,
+            error=err_msg,
+        )
+
+    if _is_cancelled():
+        reason = "Interrupted by parent signal" if _INTERRUPTED.is_set() else "Cancelled by caller"
+        return _failure_outcome(reason, -2, duration_sec=0.0)
 
     cmd = adapter.build_command(
         bin_path=bin_path,
@@ -1112,9 +1139,12 @@ def run_single_reviewer(
                 rc = ret
                 break
             now = time.monotonic()
-            if _INTERRUPTED.is_set():
+            if _is_cancelled():
                 _terminate_pgid(pgid, grace_sec=2.0)
-                proc.wait(timeout=3)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
                 rc = -2
                 break
             if now >= deadline:
@@ -1152,8 +1182,9 @@ def run_single_reviewer(
     if timed_out:
         return _failure_outcome(f"{reviewer} timed out after {timeout}s", rc, duration_sec=duration)
 
-    if _INTERRUPTED.is_set():
-        return _failure_outcome("Interrupted by parent signal", rc, duration_sec=duration)
+    if _is_cancelled():
+        reason = "Interrupted by parent signal" if _INTERRUPTED.is_set() else "Cancelled by caller"
+        return _failure_outcome(reason, rc, duration_sec=duration)
 
     parsed = adapter.parse_output(
         rc=rc,
@@ -1168,29 +1199,29 @@ def run_single_reviewer(
         active_run.write_text(response_name, parsed.text.strip() + "\n")
         saved_resp_name = response_name
 
-    return {
-        "name": reviewer,
-        "status": verdict["status"],
-        "execution_ok": verdict["execution_ok"],
-        "review_valid": verdict["review_valid"],
-        "repo_verification": verdict["repo_verification"],
-        "resumable": verdict["resumable"],
-        "validity_warnings": verdict["validity_warnings"],
-        "requested_model": model,
-        "actual_model": parsed.actual_model,
-        "profile": profile,
-        "effort": effort,
-        "isolated": isolated if reviewer == "claude" else None,
-        "cli_version": cli_version,
-        "smoke_attested": smoke_attested,
-        "session_id": parsed.session_id,
-        "duration_sec": duration,
-        "exit_code": rc,
-        "response_file": saved_resp_name,
-        "raw_file": raw_name,
-        "stderr_file": stderr_name,
-        "error": parsed.error_detail if verdict["status"] == "error" else None,
-    }
+    return ReviewerOutcome(
+        name=reviewer,
+        status=verdict["status"],
+        execution_ok=verdict["execution_ok"],
+        review_valid=verdict["review_valid"],
+        repo_verification=verdict["repo_verification"],
+        resumable=verdict["resumable"],
+        validity_warnings=tuple(verdict["validity_warnings"]),
+        requested_model=model,
+        actual_model=parsed.actual_model,
+        profile=profile,
+        effort=effort,
+        isolated=isolated if reviewer == "claude" else None,
+        cli_version=cli_version,
+        smoke_attested=smoke_attested,
+        session_id=parsed.session_id,
+        duration_sec=duration,
+        exit_code=rc,
+        response_file=saved_resp_name,
+        raw_file=raw_name,
+        stderr_file=stderr_name,
+        error=parsed.error_detail if verdict["status"] == "error" else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3367,17 +3398,183 @@ class ReviewArchive(ReadOnlyArchive):
 
 
 # ---------------------------------------------------------------------------
-# Argument Parsing & Orchestration
+# Programmatic Review Seam & Shared Preflight
 # ---------------------------------------------------------------------------
 
-def parse_model_overrides(raw_model: str, reviewers: list[str]) -> dict[str, str]:
+@dataclass(frozen=True)
+class ReviewRequest:
+    """Typed programmatic request for executing a new or resumed Review Run."""
+
+    proposal: str
+    cwd: Path | str = "."
+    cache_dir: Path | str | None = None
+    reviewer: str = "auto"
+    host: str = "auto"
+    allow_self: bool = False
+    isolated: bool | None = None
+    mode: str | None = None
+    focus: str = ""
+    model: str = ""
+    effort: str = ""
+    profile: str | None = None
+    timeout: int = DEFAULT_TIMEOUT_SEC
+    resume: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewerOutcome:
+    """Structured per-Reviewer execution, validity, and archival outcome."""
+
+    name: str
+    status: str
+    execution_ok: bool
+    review_valid: str
+    repo_verification: str
+    resumable: bool
+    validity_warnings: tuple[str, ...]
+    requested_model: str | None
+    actual_model: str | None
+    profile: str | None
+    effort: str | None
+    isolated: bool | None
+    cli_version: str
+    smoke_attested: bool
+    session_id: str | None
+    duration_sec: float
+    exit_code: int
+    response_file: str | None
+    raw_file: str
+    stderr_file: str
+    error: str | None
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        """Serialize outcome into the authoritative meta.json reviewer record shape."""
+        return {
+            "name": self.name,
+            "status": self.status,
+            "execution_ok": self.execution_ok,
+            "review_valid": self.review_valid,
+            "repo_verification": self.repo_verification,
+            "resumable": self.resumable,
+            "validity_warnings": list(self.validity_warnings),
+            "requested_model": self.requested_model,
+            "actual_model": self.actual_model,
+            "profile": self.profile,
+            "effort": self.effort,
+            "isolated": self.isolated,
+            "cli_version": self.cli_version,
+            "smoke_attested": self.smoke_attested,
+            "session_id": self.session_id,
+            "duration_sec": self.duration_sec,
+            "exit_code": self.exit_code,
+            "response_file": self.response_file,
+            "raw_file": self.raw_file,
+            "stderr_file": self.stderr_file,
+            "error": self.error,
+        }
+
+
+@dataclass(frozen=True)
+class ReviewRunResult:
+    """Structured result returned by run_review() without stdout/stdin side effects."""
+
+    archived_run: ArchivedRun
+    outcomes: tuple[ReviewerOutcome, ...]
+    exit_code: int
+
+    @property
+    def run_id(self) -> str:
+        return self.archived_run.run_id
+
+    @property
+    def archive_dir(self) -> Path:
+        return self.archived_run.archive_dir
+
+    @property
+    def meta(self) -> Mapping[str, Any]:
+        return MappingProxyType(self.archived_run.meta)
+
+    @property
+    def responses(self) -> Mapping[str, str]:
+        return MappingProxyType(self.archived_run.responses)
+
+    @property
+    def cwd(self) -> str:
+        return str(self.archived_run.meta["cwd"])
+
+    @property
+    def host(self) -> str:
+        return str(self.archived_run.meta["host"])
+
+    @property
+    def mode(self) -> str:
+        return str(self.archived_run.meta["mode"])
+
+    @property
+    def isolated(self) -> bool:
+        return bool(self.archived_run.meta["isolated"])
+
+    @property
+    def parent_run_id(self) -> str | None:
+        val = self.archived_run.meta.get("parent_run_id")
+        return val if isinstance(val, str) else None
+
+    @property
+    def git_coverage(self) -> dict[str, Any] | None:
+        cov = self.archived_run.meta.get("git_coverage")
+        return dict(cov) if isinstance(cov, dict) else None
+
+
+@dataclass(frozen=True)
+class _ResolvedReviewerSpec:
+    """Validated per-Reviewer executable, environment, version, and attestation state."""
+
+    bin_path: Path
+    child_env: Mapping[str, str]
+    cli_version: str
+    smoke_attested: bool
+
+
+@dataclass(frozen=True)
+class _PreparedReview:
+    """Input-independent preflight state handed from _preflight_review() to run_review()."""
+
+    archive: ReviewArchive
+    host: str
+    is_resume: bool
+    parent: ResumeParent | None
+    mode: str
+    isolated: bool
+    selected_reviewers: tuple[str, ...]
+    model_map: Mapping[str, str]
+    effort: str | None
+    effective_codex_profile: str | None
+    resolved_specs: Mapping[str, _ResolvedReviewerSpec]
+    timeout: int
+    focus: str
+
+
+def _parse_explicit_reviewers(raw: str) -> list[str]:
+    """Parse and validate a comma-separated --reviewer selection."""
+    reviewers = [r.strip() for r in raw.split(",") if r.strip()]
+    if not reviewers:
+        raise ReviewError("No valid reviewer specified.")
+    for rname in reviewers:
+        if rname not in VALID_BACKENDS:
+            raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
+    if len(set(reviewers)) != len(reviewers):
+        raise ReviewError("Duplicate reviewer names in --reviewer list.")
+    return reviewers
+
+
+def parse_model_overrides(raw_model: str, reviewers: Sequence[str]) -> dict[str, str]:
     """Parse single `--model foo` (1 reviewer) or `codex:foo,claude:bar` mappings."""
     if not raw_model.strip():
         return {}
     stripped = raw_model.strip()
     parts = [p.strip() for p in stripped.split(",") if p.strip()]
     has_backend_prefix = any(
-        ":" in p and p.split(":", 1)[0] in VALID_BACKENDS
+        ":" in p and p.split(":", 1)[0].strip() in VALID_BACKENDS
         for p in parts
     )
     if not has_backend_prefix:
@@ -3391,11 +3588,312 @@ def parse_model_overrides(raw_model: str, reviewers: list[str]) -> dict[str, str
     for p in parts:
         if ":" not in p:
             raise ReviewError(f"Invalid --model entry {p!r}; expected backend:model.")
-        backend, model_name = p.split(":", 1)
+        backend_raw, model_raw = p.split(":", 1)
+        backend = backend_raw.strip()
+        model_name = model_raw.strip()
         if backend not in VALID_BACKENDS or not model_name:
             raise ReviewError(f"Invalid --model mapping {p!r}.")
         mapping[backend] = model_name
     return mapping
+
+
+def _validate_review_request_shape(request: ReviewRequest) -> None:
+    """Validate input-independent ReviewRequest field types and basic invariants."""
+    if not isinstance(request, ReviewRequest):
+        raise ReviewError("request must be a ReviewRequest instance.")
+    if not isinstance(request.timeout, int) or isinstance(request.timeout, bool) or request.timeout <= 0:
+        raise ReviewError("--timeout must be greater than 0.")
+    if not isinstance(request.cwd, (Path, str)) or not str(request.cwd).strip():
+        raise ReviewError("--cwd must be a non-empty path.")
+    if request.cache_dir is not None and not isinstance(request.cache_dir, (Path, str)):
+        raise ReviewError("--cache-dir must be a path or string.")
+    for field_name, val in (
+        ("reviewer", request.reviewer),
+        ("host", request.host),
+        ("focus", request.focus),
+        ("model", request.model),
+        ("effort", request.effort),
+    ):
+        if not isinstance(val, str):
+            raise ReviewError(f"{field_name} must be a string.")
+    if not isinstance(request.allow_self, bool):
+        raise ReviewError("allow_self must be a boolean.")
+    if request.isolated is not None and not isinstance(request.isolated, bool):
+        raise ReviewError("isolated must be a boolean or None.")
+    if request.profile is not None and not isinstance(request.profile, str):
+        raise ReviewError("--profile must be a string or None.")
+    if request.mode is not None and (not isinstance(request.mode, str) or request.mode not in VALID_MODES):
+        raise ReviewError(
+            f"Unsupported --mode value: {request.mode!r}. Valid choices: {', '.join(VALID_MODES)}"
+        )
+    if request.resume is not None and (not isinstance(request.resume, str) or not request.resume.strip()):
+        raise ReviewError("--resume requires a non-empty value.")
+
+
+def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _PreparedReview:
+    """Validate all input-independent Review Run rules before reading proposal input."""
+    _validate_review_request_shape(request)
+    cache_dir: Path | str = (
+        request.cache_dir
+        if request.cache_dir is not None
+        else (env.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review")
+    )
+    archive = ReviewArchive.open(request.cwd, cache_dir)
+    resolved_cwd = archive.cwd
+    resolved_cache = archive.root
+
+    host = detect_host(request.host, env)
+    is_resume = request.resume is not None
+    parent: ResumeParent | None = None
+
+    if is_resume:
+        assert request.resume is not None
+        parent = archive.resolve_resume_parent(request.resume)
+        parent_run_id = parent.run_id
+        if str(resolved_cwd) != parent.cwd:
+            raise ReviewError(
+                f"--resume cwd mismatch: current {resolved_cwd} != archived {parent.cwd}."
+            )
+
+        mode = parent.mode if request.mode is None else request.mode
+        if request.mode is not None and request.mode != parent.mode:
+            raise ReviewError(
+                f"--resume --mode mismatch: passed {request.mode!r} != archived {parent.mode!r}."
+            )
+
+        saved_isolated = parent.isolated
+        isolated = saved_isolated if request.isolated is None else bool(request.isolated)
+        if request.isolated is not None and isolated != saved_isolated:
+            raise ReviewError(
+                f"--resume --isolated mismatch: passed {isolated} != archived {saved_isolated}."
+            )
+
+        resumable_names = list(parent.resumable_reviewers)
+        if not resumable_names:
+            raise ReviewError(f"Archived run {parent_run_id} has no resumable reviewer sessions.")
+
+        req_raw = request.reviewer.strip()
+        if req_raw in ("", "auto"):
+            if len(parent.reviewer_names) > 1:
+                hints = " | ".join(
+                    f"--reviewer {name} --resume {parent_run_id}" for name in resumable_names
+                )
+                raise ReviewError(
+                    f"Parent run {parent_run_id} has multiple reviewers; specify --reviewer <name> or --reviewer all. Examples: {hints}"
+                )
+            only_name = parent.reviewer_names[0]
+            if not parent.is_resumable(only_name):
+                raise ReviewError(f"Reviewer {only_name} in {parent_run_id} is not resumable.")
+            selected_reviewers = [only_name]
+        elif req_raw == "all":
+            skipped = [n for n in parent.reviewer_names if not parent.is_resumable(n)]
+            if skipped:
+                _stderr_log(f"skipping non-resumable reviewer(s) from {parent_run_id}: {', '.join(skipped)}")
+            selected_reviewers = resumable_names
+        else:
+            selected_reviewers = _parse_explicit_reviewers(req_raw)
+            for rname in selected_reviewers:
+                if not parent.has_reviewer(rname):
+                    raise ReviewError(f"Reviewer {rname!r} was not part of archived run {parent_run_id}.")
+                if not parent.is_resumable(rname):
+                    raise ReviewError(
+                        f"Reviewer {rname!r} failed or is non-resumable in {parent_run_id}; start a fresh review instead."
+                    )
+
+        codex_saved_profile: str | None = None
+        if "codex" in selected_reviewers:
+            codex_saved_profile = parent.reviewer_profile("codex")
+            if request.profile is not None and request.profile != (codex_saved_profile or ""):
+                raise ReviewError(
+                    f"--resume --profile mismatch for codex: passed {request.profile!r} != archived {(codex_saved_profile or '')!r}."
+                )
+        elif request.profile is not None:
+            raise ReviewError("--profile is only supported for codex.")
+        effective_codex_profile = codex_saved_profile
+    else:
+        mode = request.mode or "plan"
+        isolated = bool(request.isolated) if request.isolated is not None else False
+        req_raw = request.reviewer.strip() or "auto"
+        if req_raw == "all":
+            raise ReviewError("--reviewer all is only valid with --resume.")
+        if req_raw == "auto":
+            if host not in AUTO_ROUTE_MAP:
+                raise ReviewError("Cannot use --reviewer auto without a known --host. Pass --host <agy|claude|codex> or --reviewer <name>.")
+            selected_reviewers = [AUTO_ROUTE_MAP[host]]
+        else:
+            selected_reviewers = _parse_explicit_reviewers(req_raw)
+        if request.profile and any(r != "codex" for r in selected_reviewers):
+            raise ReviewError("--profile is only supported when reviewing exclusively with codex.")
+        if isolated and "claude" not in selected_reviewers:
+            raise ReviewError("--isolated is only applicable when claude is included in --reviewer.")
+        effective_codex_profile = request.profile if request.profile else None
+
+    if not request.allow_self and host in selected_reviewers:
+        raise ReviewError(
+            f"Refusing self-review ({host} -> {host}) to avoid recursion. Choose another --reviewer or pass --allow-self."
+        )
+
+    model_map = parse_model_overrides(request.model, selected_reviewers)
+    effort_val = request.effort.strip() or None
+
+    for rname in selected_reviewers:
+        ADAPTERS[rname].validate_preflight(
+            model=model_map.get(rname),
+            effort=effort_val,
+            profile=effective_codex_profile if rname == "codex" else None,
+            isolated=isolated,
+        )
+
+    attestations = archive.load_attestations()
+    resolved_specs: dict[str, _ResolvedReviewerSpec] = {}
+    for rname in selected_reviewers:
+        bin_path = resolve_binary(rname, env)
+        if bin_path is None:
+            raise ReviewError(f"CLI binary for {rname!r} not found in PATH or standard install paths.")
+        child_env = build_child_env(rname, bin_path, env)
+        cli_version = get_cli_version(rname, bin_path, child_env)
+        att = attestations.get(rname)
+        smoke_attested = bool(
+            isinstance(att, dict) and att.get("smoke_passed") is True and att.get("cli_version") == cli_version
+        )
+        if not is_resume and request.reviewer.strip() == "auto" and not smoke_attested:
+            raise ReviewError(
+                f"Auto-selected backend {rname!r} ({cli_version}) has no matching live smoke attestation in "
+                f"{resolved_cache / 'verified_backends.json'}. Run `python3 ~/cross-ai-review/tests/smoke_test.py --backends {rname}` "
+                f"(or invoke explicitly with `--reviewer {rname}`)."
+            )
+        if not smoke_attested:
+            _stderr_log(
+                f"warning: {rname} ({cli_version}) is not smoke-attested in verified_backends.json; proceeding due to explicit selection."
+            )
+        resolved_specs[rname] = _ResolvedReviewerSpec(
+            bin_path=bin_path,
+            child_env=MappingProxyType(child_env),
+            cli_version=cli_version,
+            smoke_attested=smoke_attested,
+        )
+
+    return _PreparedReview(
+        archive=archive,
+        host=host,
+        is_resume=is_resume,
+        parent=parent,
+        mode=mode,
+        isolated=isolated,
+        selected_reviewers=tuple(selected_reviewers),
+        model_map=MappingProxyType(model_map),
+        effort=effort_val,
+        effective_codex_profile=effective_codex_profile,
+        resolved_specs=MappingProxyType(resolved_specs),
+        timeout=request.timeout,
+        focus=request.focus,
+    )
+
+
+def _compute_run_exit_code(outcomes: Sequence[ReviewerOutcome]) -> int:
+    ok_count = sum(1 for o in outcomes if o.status in ("ok", "ok_with_warnings"))
+    if outcomes and ok_count == len(outcomes):
+        return 0
+    if ok_count > 0:
+        return 2
+    return 1
+
+
+def run_review(
+    request: ReviewRequest,
+    *,
+    env: Mapping[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
+    _prepared: _PreparedReview | None = None,
+) -> ReviewRunResult:
+    """Execute a new or resumed Review Run programmatically without stdin/stdout/signal side effects."""
+    effective_env = os.environ if env is None else env
+    if _prepared is None:
+        prepared = _preflight_review(request, env=effective_env)
+    else:
+        if not isinstance(_prepared, _PreparedReview):
+            raise ReviewError("_prepared must be produced by _preflight_review().")
+        prepared = _prepared
+
+    if not isinstance(request.proposal, str) or not request.proposal.strip():
+        raise ReviewError("Proposal/follow-up input is empty.")
+
+    git_coverage: dict[str, Any] | None = None
+    git_snapshot = ""
+    if prepared.mode == "code" and not prepared.is_resume:
+        git_snapshot, git_coverage = collect_git_snapshot(prepared.archive.cwd)
+
+    assembled_prompt = assemble_prompt(
+        mode=prepared.mode,
+        proposal=request.proposal,
+        focus=prepared.focus,
+        git_snapshot=git_snapshot,
+        is_resume=prepared.is_resume,
+    )
+
+    for rname in prepared.selected_reviewers:
+        ADAPTERS[rname].validate_prompt(assembled_prompt)
+
+    run_cm = (
+        prepared.archive.open_resume_run(prepared.parent, prepared.selected_reviewers)
+        if prepared.is_resume and prepared.parent is not None
+        else prepared.archive.open_new_run()
+    )
+    with run_cm as active_run:
+        active_run.write_text("request.md", request.proposal.strip() + "\n")
+        active_run.write_text("payload.md", assembled_prompt)
+
+        def _invoke(rname: str) -> ReviewerOutcome:
+            spec = prepared.resolved_specs[rname]
+            return run_single_reviewer(
+                reviewer=rname,
+                adapter=ADAPTERS[rname],
+                bin_path=spec.bin_path,
+                child_env=dict(spec.child_env),
+                resolved_cwd=prepared.archive.cwd,
+                active_run=active_run,
+                assembled_prompt=assembled_prompt,
+                model=prepared.model_map.get(rname),
+                effort=prepared.effort,
+                profile=prepared.effective_codex_profile if rname == "codex" else None,
+                isolated=prepared.isolated,
+                timeout=prepared.timeout,
+                session_id=active_run.resumed_sessions.get(rname) if prepared.is_resume else None,
+                mode=prepared.mode,
+                is_resume=prepared.is_resume,
+                cli_version=spec.cli_version,
+                smoke_attested=spec.smoke_attested,
+                cancel_event=cancel_event,
+            )
+
+        with ThreadPoolExecutor(max_workers=len(prepared.selected_reviewers)) as pool:
+            outcomes = tuple(pool.map(_invoke, prepared.selected_reviewers))
+
+        meta: dict[str, Any] = {
+            "run_id": active_run.run_id,
+            "created_at": _now_iso(),
+            "cwd": str(prepared.archive.cwd),
+            "host": prepared.host,
+            "mode": prepared.mode,
+            "focus": prepared.focus,
+            "isolated": prepared.isolated,
+            "parent_run_id": active_run.parent_run_id,
+            "git_coverage": git_coverage,
+            "reviewers": [o.to_meta_dict() for o in outcomes],
+        }
+        any_resumable = any(o.resumable for o in outcomes)
+        archived_run = active_run.commit(meta, update_latest=any_resumable)
+
+    return ReviewRunResult(
+        archived_run=archived_run,
+        outcomes=outcomes,
+        exit_code=_compute_run_exit_code(outcomes),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Argument Parsing & Orchestration
+# ---------------------------------------------------------------------------
 
 
 def read_proposal_input(input_file: str) -> str:
@@ -3551,17 +4049,29 @@ def resolve_cli_mode(args: argparse.Namespace) -> CliModeSelection:
     return CliModeSelection("review")
 
 
-def _parse_explicit_reviewers(raw: str) -> list[str]:
-    """Parse and validate a comma-separated --reviewer selection."""
-    reviewers = [r.strip() for r in raw.split(",") if r.strip()]
-    if not reviewers:
-        raise ReviewError("No valid reviewer specified.")
-    for rname in reviewers:
-        if rname not in VALID_BACKENDS:
-            raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
-    if len(set(reviewers)) != len(reviewers):
-        raise ReviewError("Duplicate reviewer names in --reviewer list.")
-    return reviewers
+def _build_review_request_from_args(
+    args: argparse.Namespace,
+    cli: CliModeSelection,
+    *,
+    proposal: str = "",
+) -> ReviewRequest:
+    """Build a ReviewRequest from parsed CLI arguments and exclusive CLI mode."""
+    return ReviewRequest(
+        proposal=proposal,
+        cwd=args.cwd,
+        cache_dir=args.cache_dir,
+        reviewer=args.reviewer,
+        host=args.host,
+        allow_self=bool(args.allow_self),
+        isolated=args.isolated,
+        mode=args.mode,
+        focus=args.focus,
+        model=args.model,
+        effort=args.effort,
+        profile=args.profile,
+        timeout=args.timeout,
+        resume=cli.target if cli.mode == "resume" else None,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3604,11 +4114,8 @@ def main(argv: list[str] | None = None) -> int:
             print(format_markdown_report(archived), end="")
         return 0
 
-    archive = ReviewArchive.open(args.cwd, args.cache_dir)
-    resolved_cwd = archive.cwd
-    resolved_cache = archive.root
-
     if cli.mode == "prune":
+        archive = ReviewArchive.open(args.cwd, args.cache_dir)
         result = archive.prune(args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -3622,226 +4129,35 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
-    host = detect_host(args.host, os.environ)
-    is_resume = cli.mode == "resume"
-    parent: ResumeParent | None = None
-
-    if is_resume:
-        if cli.target is None:
-            raise ReviewError("--resume requires a non-empty value.")
-        parent = archive.resolve_resume_parent(cli.target)
-        parent_run_id = parent.run_id
-        if str(resolved_cwd) != parent.cwd:
-            raise ReviewError(
-                f"--resume cwd mismatch: current {resolved_cwd} != archived {parent.cwd}."
-            )
-
-        mode = parent.mode if args.mode is None else args.mode
-        if args.mode is not None and args.mode != parent.mode:
-            raise ReviewError(
-                f"--resume --mode mismatch: passed {args.mode!r} != archived {parent.mode!r}."
-            )
-
-        saved_isolated = parent.isolated
-        isolated = saved_isolated if args.isolated is None else bool(args.isolated)
-        if args.isolated is not None and isolated != saved_isolated:
-            raise ReviewError(
-                f"--resume --isolated mismatch: passed {isolated} != archived {saved_isolated}."
-            )
-
-        resumable_names = list(parent.resumable_reviewers)
-        if not resumable_names:
-            raise ReviewError(f"Archived run {parent_run_id} has no resumable reviewer sessions.")
-
-        req_raw = args.reviewer.strip()
-        if req_raw in ("", "auto"):
-            if len(parent.reviewer_names) > 1:
-                hints = " | ".join(
-                    f"--reviewer {name} --resume {parent_run_id}" for name in resumable_names
-                )
-                raise ReviewError(
-                    f"Parent run {parent_run_id} has multiple reviewers; specify --reviewer <name> or --reviewer all. Examples: {hints}"
-                )
-            only_name = parent.reviewer_names[0]
-            if not parent.is_resumable(only_name):
-                raise ReviewError(f"Reviewer {only_name} in {parent_run_id} is not resumable.")
-            selected_reviewers = [only_name]
-        elif req_raw == "all":
-            skipped = [n for n in parent.reviewer_names if not parent.is_resumable(n)]
-            if skipped:
-                _stderr_log(f"skipping non-resumable reviewer(s) from {parent_run_id}: {', '.join(skipped)}")
-            selected_reviewers = resumable_names
-        else:
-            selected_reviewers = _parse_explicit_reviewers(req_raw)
-            for rname in selected_reviewers:
-                if not parent.has_reviewer(rname):
-                    raise ReviewError(f"Reviewer {rname!r} was not part of archived run {parent_run_id}.")
-                if not parent.is_resumable(rname):
-                    raise ReviewError(
-                        f"Reviewer {rname!r} failed or is non-resumable in {parent_run_id}; start a fresh review instead."
-                    )
-
-        # Profile inheritance/mismatch check for codex
-        codex_saved_profile: str | None = None
-        if "codex" in selected_reviewers:
-            codex_saved_profile = parent.reviewer_profile("codex")
-            if args.profile is not None and args.profile != (codex_saved_profile or ""):
-                raise ReviewError(
-                    f"--resume --profile mismatch for codex: passed {args.profile!r} != archived {(codex_saved_profile or '')!r}."
-                )
-        elif args.profile is not None:
-            raise ReviewError("--profile is only supported for codex.")
-        effective_codex_profile = codex_saved_profile
-    else:
-        mode = args.mode or "plan"
-        isolated = bool(args.isolated) if args.isolated is not None else False
-        req_raw = args.reviewer.strip() or "auto"
-        if req_raw == "all":
-            raise ReviewError("--reviewer all is only valid with --resume.")
-        if req_raw == "auto":
-            if host not in AUTO_ROUTE_MAP:
-                raise ReviewError("Cannot use --reviewer auto without a known --host. Pass --host <agy|claude|codex> or --reviewer <name>.")
-            selected_reviewers = [AUTO_ROUTE_MAP[host]]
-        else:
-            selected_reviewers = _parse_explicit_reviewers(req_raw)
-        if args.profile and any(r != "codex" for r in selected_reviewers):
-            raise ReviewError("--profile is only supported when reviewing exclusively with codex.")
-        if isolated and "claude" not in selected_reviewers:
-            raise ReviewError("--isolated is only applicable when claude is included in --reviewer.")
-        effective_codex_profile = args.profile if args.profile else None
-
-    if not args.allow_self and host in selected_reviewers:
-        raise ReviewError(
-            f"Refusing self-review ({host} -> {host}) to avoid recursion. Choose another --reviewer or pass --allow-self."
-        )
-
-    model_map = parse_model_overrides(args.model, selected_reviewers)
-    effort_val = args.effort.strip() or None
-
-    # Resolve binaries, child environments, CLI versions & attestation gate BEFORE reading input or creating run dir
-    attestations = archive.load_attestations()
-    resolved_specs: dict[str, dict[str, Any]] = {}
-    for rname in selected_reviewers:
-        bin_path = resolve_binary(rname)
-        if bin_path is None:
-            raise ReviewError(f"CLI binary for {rname!r} not found in PATH or standard install paths.")
-        child_env = build_child_env(rname, bin_path)
-        cli_version = get_cli_version(rname, bin_path, child_env)
-        att = attestations.get(rname)
-        smoke_attested = bool(
-            isinstance(att, dict) and att.get("smoke_passed") is True and att.get("cli_version") == cli_version
-        )
-        if not is_resume and args.reviewer.strip() == "auto" and not smoke_attested:
-            raise ReviewError(
-                f"Auto-selected backend {rname!r} ({cli_version}) has no matching live smoke attestation in "
-                f"{resolved_cache / 'verified_backends.json'}. Run `python3 ~/cross-ai-review/tests/smoke_test.py --backends {rname}` "
-                f"(or invoke explicitly with `--reviewer {rname}`)."
-            )
-        if not smoke_attested:
-            _stderr_log(
-                f"warning: {rname} ({cli_version}) is not smoke-attested in verified_backends.json; proceeding due to explicit selection."
-            )
-        resolved_specs[rname] = {
-            "bin_path": bin_path,
-            "child_env": child_env,
-            "cli_version": cli_version,
-            "smoke_attested": smoke_attested,
-        }
-
+    base_request = _build_review_request_from_args(args, cli)
+    prepared = _preflight_review(base_request, env=os.environ)
     proposal_text = read_proposal_input(args.input_file)
-    git_coverage: dict[str, Any] | None = None
-    git_snapshot = ""
-    if mode == "code" and not is_resume:
-        git_snapshot, git_coverage = collect_git_snapshot(resolved_cwd)
+    request = replace(base_request, proposal=proposal_text)
 
-    assembled_prompt = assemble_prompt(
-        mode=mode,
-        proposal=proposal_text,
-        focus=args.focus,
-        git_snapshot=git_snapshot,
-        is_resume=is_resume,
-    )
-
-    # Validate inputs per adapter (e.g. Agy 102400B ceiling and --effort/--model check) before creating run dir
-    for rname in selected_reviewers:
-        ADAPTERS[rname].validate_inputs(
-            assembled_prompt=assembled_prompt,
-            model=model_map.get(rname),
-            effort=effort_val,
-            profile=effective_codex_profile if rname == "codex" else None,
-            isolated=isolated,
-        )
-
-    run_cm = (
-        archive.open_resume_run(parent, selected_reviewers)
-        if is_resume and parent is not None
-        else archive.open_new_run()
-    )
-    with run_cm as active_run:
-        prev_sigint = signal.getsignal(signal.SIGINT)
-        prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _signal_handler)
+        signal.signal(signal.SIGTERM, _signal_handler)
+    try:
+        run_result = run_review(request, env=os.environ, _prepared=prepared)
+    finally:
         if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGINT, _signal_handler)
-            signal.signal(signal.SIGTERM, _signal_handler)
-        try:
-            active_run.write_text("request.md", proposal_text.strip() + "\n")
-            active_run.write_text("payload.md", assembled_prompt)
-
-            def _invoke(rname: str) -> dict[str, Any]:
-                spec = resolved_specs[rname]
-                return run_single_reviewer(
-                    reviewer=rname,
-                    adapter=ADAPTERS[rname],
-                    bin_path=spec["bin_path"],
-                    child_env=spec["child_env"],
-                    resolved_cwd=resolved_cwd,
-                    active_run=active_run,
-                    assembled_prompt=assembled_prompt,
-                    model=model_map.get(rname),
-                    effort=effort_val,
-                    profile=effective_codex_profile if rname == "codex" else None,
-                    isolated=isolated,
-                    timeout=args.timeout,
-                    session_id=active_run.resumed_sessions.get(rname) if is_resume else None,
-                    mode=mode,
-                    is_resume=is_resume,
-                    cli_version=spec["cli_version"],
-                    smoke_attested=spec["smoke_attested"],
-                )
-
-            with ThreadPoolExecutor(max_workers=len(selected_reviewers)) as pool:
-                reviewer_results = list(pool.map(_invoke, selected_reviewers))
-
-            meta: dict[str, Any] = {
-                "run_id": active_run.run_id,
-                "created_at": _now_iso(),
-                "cwd": str(resolved_cwd),
-                "host": host,
-                "mode": mode,
-                "focus": args.focus,
-                "isolated": isolated,
-                "parent_run_id": active_run.parent_run_id,
-                "git_coverage": git_coverage,
-                "reviewers": reviewer_results,
-            }
-            any_resumable = any(r.get("resumable") for r in reviewer_results)
-            archived_run = active_run.commit(meta, update_latest=any_resumable)
-        finally:
-            if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, prev_sigint)
-                signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     if args.json:
-        print(json.dumps(format_json_report(archived_run, include_archive_dir=True), ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                format_json_report(run_result.archived_run, include_archive_dir=True),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
-        print(format_markdown_report(archived_run), end="")
+        print(format_markdown_report(run_result.archived_run), end="")
 
-    ok_count = sum(1 for r in reviewer_results if r["status"] in ("ok", "ok_with_warnings"))
-    if ok_count == len(reviewer_results):
-        return 0
-    if ok_count > 0:
-        return 2
-    return 1
+    return run_result.exit_code
 
 
 if __name__ == "__main__":
