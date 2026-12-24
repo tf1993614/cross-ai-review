@@ -1438,6 +1438,21 @@ except mod.ReviewError as exc:
             _assert_lock_unlocked(self, cache / "locks" / _adr0002_session_lock_name("codex", "sid-pruned"))
 
 
+class _HookedStdin(io.StringIO):
+    """StringIO stdin that fires a side-effect hook once upon read()."""
+
+    def __init__(self, text: str, hook: Callable[[], None]) -> None:
+        super().__init__(text)
+        self._hook = hook
+        self._fired = False
+
+    def read(self, size: int | None = -1) -> str:
+        if not self._fired:
+            self._fired = True
+            self._hook()
+        return super().read(size)
+
+
 class CliResumeIntegrationTests(unittest.TestCase):
     def test_legacy_archive_and_lock_helpers_are_retired(self) -> None:
         self.assertFalse(hasattr(review, "SessionLock"))
@@ -1522,15 +1537,6 @@ print(json.dumps({{"type": "turn.completed"}}))
             os.mkfifo(dir_2 / "response-codex.md")
             os.symlink(os.path.join("runs", run_1), cache / "latest")
 
-            class _HookedStdin(io.StringIO):
-                def __init__(self, text: str, hook: Callable[[], None]) -> None:
-                    super().__init__(text)
-                    self._hook = hook
-
-                def read(self, size: int | None = -1) -> str:
-                    self._hook()
-                    return super().read(size)
-
             def _retarget_latest() -> None:
                 (cache / "latest").unlink()
                 os.symlink(os.path.join("runs", run_2), cache / "latest")
@@ -1598,15 +1604,6 @@ if "--version" in sys.argv:
 sys.exit(0)
 """,
             )
-
-            class _HookedStdin(io.StringIO):
-                def __init__(self, text: str, hook: Callable[[], None]) -> None:
-                    super().__init__(text)
-                    self._hook = hook
-
-                def read(self, size: int | None = -1) -> str:
-                    self._hook()
-                    return super().read(size)
 
             # 1. Concurrent prune removes parent between lookup and lock acquisition
             cache_prune = root / "cache_prune"

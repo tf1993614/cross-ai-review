@@ -2209,8 +2209,8 @@ def _parse_resume_parent_meta(meta: Any, *, expected_run_id: str) -> _ParsedPare
     )
 
 
-def _read_resume_parent_meta(run_fd: int, run_id: str) -> _ParsedParentMeta:
-    """Read and validate only meta.json inside an open parent run directory fd."""
+def _read_run_meta_json(run_fd: int, run_id: str) -> Any:
+    """Read and decode meta.json inside an open run directory fd."""
     raw_meta = _read_text_nofollow(
         run_fd,
         "meta.json",
@@ -2219,9 +2219,14 @@ def _read_resume_parent_meta(run_fd: int, run_id: str) -> _ParsedParentMeta:
     )
     assert raw_meta is not None
     try:
-        meta = json.loads(raw_meta)
+        return json.loads(raw_meta)
     except json.JSONDecodeError as exc:
         raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
+
+
+def _read_resume_parent_meta(run_fd: int, run_id: str) -> _ParsedParentMeta:
+    """Read and validate only meta.json inside an open parent run directory fd."""
+    meta = _read_run_meta_json(run_fd, run_id)
     return _parse_resume_parent_meta(meta, expected_run_id=run_id)
 
 
@@ -2393,17 +2398,7 @@ class ReadOnlyArchive:
     def load_run(self, ref: str) -> ArchivedRun:
         """Load one archived Review Run and materialize its responses."""
         with self._open_run_dir_under_shared_lock(ref) as (run_id, run_fd):
-            raw_meta = _read_text_nofollow(
-                run_fd,
-                "meta.json",
-                description=f"meta.json in {run_id}",
-                allow_missing=False,
-            )
-            assert raw_meta is not None
-            try:
-                meta = json.loads(raw_meta)
-            except json.JSONDecodeError as exc:
-                raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
+            meta = _read_run_meta_json(run_fd, run_id)
             reviewers_raw = _validate_run_meta_structure(meta, expected_run_id=run_id)
             responses = _materialize_responses(run_fd, run_id, reviewers_raw)
 
@@ -2839,17 +2834,14 @@ class ReviewArchive(ReadOnlyArchive):
                     _release_lock_fds(cand_lock_fds)
             cand_lock_fd = cand_lock_fds[0]
 
-            try:
-                os.mkdir(candidate_id, 0o700, dir_fd=runs_fd)
-            except FileExistsError:
-                _release_lock_fds(cand_lock_fds)
-                continue
-            except OSError as exc:
-                _release_lock_fds(cand_lock_fds)
-                raise ReviewError(f"Failed to create run directory {candidate_id}: {exc}") from exc
-
             cand_run_fd: int | None = None
+            handed_to_active = False
             try:
+                try:
+                    os.mkdir(candidate_id, 0o700, dir_fd=runs_fd)
+                except FileExistsError:
+                    continue
+
                 os.ftruncate(cand_lock_fd, 0)
                 os.fsync(cand_lock_fd)
                 cand_run_fd = _open_dir_nofollow(
@@ -2860,27 +2852,28 @@ class ReviewArchive(ReadOnlyArchive):
                 )
                 assert cand_run_fd is not None
                 os.fchmod(cand_run_fd, 0o700)
-            except BaseException as exc:
-                if cand_run_fd is not None:
-                    try:
-                        os.close(cand_run_fd)
-                    except OSError:
-                        pass
-                _release_lock_fds(cand_lock_fds)
-                if isinstance(exc, OSError):
-                    raise ReviewError(f"Failed to finalize run lock {lock_name}: {exc}") from exc
-                raise
-
-            return ActiveRun(
-                run_id=candidate_id,
-                archive_root=self._root,
-                root_fd=root_fd,
-                run_fd=cand_run_fd,
-                run_lock_fd=cand_lock_fd,
-                extra_lock_fds=extra_lock_fds,
-                parent_run_id=parent_run_id,
-                resumed_sessions=resumed_sessions,
-            )
+                active = ActiveRun(
+                    run_id=candidate_id,
+                    archive_root=self._root,
+                    root_fd=root_fd,
+                    run_fd=cand_run_fd,
+                    run_lock_fd=cand_lock_fd,
+                    extra_lock_fds=extra_lock_fds,
+                    parent_run_id=parent_run_id,
+                    resumed_sessions=resumed_sessions,
+                )
+                handed_to_active = True
+                return active
+            except OSError as exc:
+                raise ReviewError(f"Failed to prepare run directory {candidate_id}: {exc}") from exc
+            finally:
+                if not handed_to_active:
+                    if cand_run_fd is not None:
+                        try:
+                            os.close(cand_run_fd)
+                        except OSError:
+                            pass
+                    _release_lock_fds(cand_lock_fds)
 
         raise ReviewError(f"Failed to allocate unique run_id after {_MAX_RUN_ID_ALLOC_ATTEMPTS} attempts.")
 
@@ -3558,6 +3551,19 @@ def resolve_cli_mode(args: argparse.Namespace) -> CliModeSelection:
     return CliModeSelection("review")
 
 
+def _parse_explicit_reviewers(raw: str) -> list[str]:
+    """Parse and validate a comma-separated --reviewer selection."""
+    reviewers = [r.strip() for r in raw.split(",") if r.strip()]
+    if not reviewers:
+        raise ReviewError("No valid reviewer specified.")
+    for rname in reviewers:
+        if rname not in VALID_BACKENDS:
+            raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
+    if len(set(reviewers)) != len(reviewers):
+        raise ReviewError("Duplicate reviewer names in --reviewer list.")
+    return reviewers
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
@@ -3666,14 +3672,8 @@ def main(argv: list[str] | None = None) -> int:
                 _stderr_log(f"skipping non-resumable reviewer(s) from {parent_run_id}: {', '.join(skipped)}")
             selected_reviewers = resumable_names
         else:
-            selected_reviewers = [r.strip() for r in req_raw.split(",") if r.strip()]
-            if not selected_reviewers:
-                raise ReviewError("No valid reviewer specified.")
-            if len(set(selected_reviewers)) != len(selected_reviewers):
-                raise ReviewError("Duplicate reviewer names in --reviewer list.")
+            selected_reviewers = _parse_explicit_reviewers(req_raw)
             for rname in selected_reviewers:
-                if rname not in VALID_BACKENDS:
-                    raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
                 if not parent.has_reviewer(rname):
                     raise ReviewError(f"Reviewer {rname!r} was not part of archived run {parent_run_id}.")
                 if not parent.is_resumable(rname):
@@ -3703,14 +3703,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ReviewError("Cannot use --reviewer auto without a known --host. Pass --host <agy|claude|codex> or --reviewer <name>.")
             selected_reviewers = [AUTO_ROUTE_MAP[host]]
         else:
-            selected_reviewers = [r.strip() for r in req_raw.split(",") if r.strip()]
-            if not selected_reviewers:
-                raise ReviewError("No valid reviewer specified.")
-        for rname in selected_reviewers:
-            if rname not in VALID_BACKENDS:
-                raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
-        if len(set(selected_reviewers)) != len(selected_reviewers):
-            raise ReviewError("Duplicate reviewer names in --reviewer list.")
+            selected_reviewers = _parse_explicit_reviewers(req_raw)
         if args.profile and any(r != "codex" for r in selected_reviewers):
             raise ReviewError("--profile is only supported when reviewing exclusively with codex.")
         if isolated and "claude" not in selected_reviewers:
