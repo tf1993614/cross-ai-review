@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, BinaryIO, Literal, Mapping
 import uuid
 
@@ -131,44 +132,6 @@ def _new_run_id() -> str:
 
 def _stderr_log(msg: str) -> None:
     print(f"[cross-ai-review] {msg}", file=sys.stderr, flush=True)
-
-
-# ---------------------------------------------------------------------------
-# Legacy SessionLock Placeholder (retired in #6) & Shared Lock Constants
-# ---------------------------------------------------------------------------
-
-_MAX_RUN_ID_ALLOC_ATTEMPTS = 64
-_COLLISION_LOCK_MARKER = b"collision\n"
-_ARCHIVE_MARKER_NAMES: frozenset[str] = frozenset(
-    {"runs", "locks", ".lock", "index.jsonl", "latest", "verified_backends.json"}
-)
-
-
-class SessionLock:
-    """Non-blocking per-(reviewer, session_id) flock preventing concurrent resume on one session."""
-
-    def __init__(self, locks_dir: Path, reviewer: str, session_id: str) -> None:
-        self.lock_path = locks_dir / _session_lock_filename(reviewer, session_id)
-        self._fd: int | None = None
-
-    def __enter__(self) -> "SessionLock":
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(fd, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise ReviewError(f"Reviewer session is already locked by another active --resume process ({self.lock_path.name}).") from exc
-        self._fd = fd
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._fd is not None:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self._fd)
-                self._fd = None
 
 
 # ---------------------------------------------------------------------------
@@ -1234,6 +1197,12 @@ def run_single_reviewer(
 # Review Archive, Workspace Hygiene & Containment
 # ---------------------------------------------------------------------------
 
+_MAX_RUN_ID_ALLOC_ATTEMPTS = 64
+_COLLISION_LOCK_MARKER = b"collision\n"
+_ARCHIVE_MARKER_NAMES: frozenset[str] = frozenset(
+    {"runs", "locks", ".lock", "index.jsonl", "latest", "verified_backends.json"}
+)
+
 _NON_GIT_STDERR_PREFIXES: tuple[str, ...] = (
     "fatal: not a git repository (or any of the parent directories):",
     "fatal: not a git repository (or any parent up to mount point ",
@@ -2128,6 +2097,134 @@ class ArchivedRun:
     responses: dict[str, str]
 
 
+@dataclass(frozen=True)
+class _ParsedParentMeta:
+    """Validated metadata extracted from a parent Review Run's meta.json."""
+
+    run_id: str
+    cwd: str
+    mode: str
+    isolated: bool
+    reviewer_names: tuple[str, ...]
+    resumable_reviewers: tuple[str, ...]
+    sessions: tuple[tuple[str, str], ...]
+    profiles: tuple[tuple[str, str | None], ...]
+
+
+@dataclass(frozen=True)
+class ResumeParent:
+    """Opaque, immutable handle pinning a resolved parent Review Run for --resume."""
+
+    run_id: str
+    cwd: str
+    mode: str
+    isolated: bool
+    _archive_root: Path = field(repr=False)
+    _run_dir_dev_ino: tuple[int, int] = field(repr=False)
+    _reviewer_names: tuple[str, ...] = field(repr=False)
+    _resumable_reviewers: tuple[str, ...] = field(repr=False)
+    _sessions: tuple[tuple[str, str], ...] = field(repr=False)
+    _profiles: tuple[tuple[str, str | None], ...] = field(repr=False)
+
+    @property
+    def reviewer_names(self) -> tuple[str, ...]:
+        return self._reviewer_names
+
+    @property
+    def resumable_reviewers(self) -> tuple[str, ...]:
+        return self._resumable_reviewers
+
+    def has_reviewer(self, reviewer: str) -> bool:
+        return reviewer in self._reviewer_names
+
+    def is_resumable(self, reviewer: str) -> bool:
+        return reviewer in self._resumable_reviewers
+
+    def reviewer_profile(self, reviewer: str) -> str | None:
+        for name, profile in self._profiles:
+            if name == reviewer:
+                return profile
+        return None
+
+    def _session_map(self) -> dict[str, str]:
+        return dict(self._sessions)
+
+
+def _parse_resume_parent_meta(meta: Any, *, expected_run_id: str) -> _ParsedParentMeta:
+    """Validate parent meta.json fields required for safe --resume binding."""
+    reviewers_raw = _validate_run_meta_structure(
+        meta,
+        expected_run_id=expected_run_id,
+        require_reviewers_key=True,
+        validate_session_ids=True,
+    )
+    cwd_val = meta.get("cwd")
+    if not isinstance(cwd_val, str) or not cwd_val.strip():
+        raise ReviewError(f"Missing or invalid cwd in meta.json for {expected_run_id}")
+    mode_val = meta.get("mode")
+    if not isinstance(mode_val, str) or mode_val not in VALID_MODES:
+        raise ReviewError(f"Invalid mode {mode_val!r} in meta.json for {expected_run_id}")
+    isolated_raw = meta.get("isolated", False)
+    if not isinstance(isolated_raw, bool):
+        raise ReviewError(f"Invalid isolated flag in meta.json for {expected_run_id}")
+
+    seen_names: set[str] = set()
+    reviewer_names: list[str] = []
+    resumable_names: list[str] = []
+    sessions: list[tuple[str, str]] = []
+    profiles: list[tuple[str, str | None]] = []
+
+    for rev in reviewers_raw:
+        rname = str(rev["name"])
+        if rname in seen_names:
+            raise ReviewError(f"Duplicate reviewer {rname!r} in meta.json for {expected_run_id}")
+        seen_names.add(rname)
+
+        resumable_raw = rev.get("resumable", False)
+        if not isinstance(resumable_raw, bool):
+            raise ReviewError(
+                f"Invalid resumable flag for reviewer {rname!r} in meta.json for {expected_run_id}"
+            )
+        profile_raw = rev.get("profile")
+        if profile_raw is not None and not isinstance(profile_raw, str):
+            raise ReviewError(
+                f"Invalid profile for reviewer {rname!r} in meta.json for {expected_run_id}"
+            )
+        sid_raw = rev.get("session_id")
+        reviewer_names.append(rname)
+        profiles.append((rname, profile_raw))
+        if resumable_raw and isinstance(sid_raw, str) and sid_raw.strip():
+            resumable_names.append(rname)
+            sessions.append((rname, sid_raw))
+
+    return _ParsedParentMeta(
+        run_id=expected_run_id,
+        cwd=cwd_val,
+        mode=mode_val,
+        isolated=isolated_raw,
+        reviewer_names=tuple(reviewer_names),
+        resumable_reviewers=tuple(resumable_names),
+        sessions=tuple(sessions),
+        profiles=tuple(profiles),
+    )
+
+
+def _read_resume_parent_meta(run_fd: int, run_id: str) -> _ParsedParentMeta:
+    """Read and validate only meta.json inside an open parent run directory fd."""
+    raw_meta = _read_text_nofollow(
+        run_fd,
+        "meta.json",
+        description=f"meta.json in {run_id}",
+        allow_missing=False,
+    )
+    assert raw_meta is not None
+    try:
+        meta = json.loads(raw_meta)
+    except json.JSONDecodeError as exc:
+        raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
+    return _parse_resume_parent_meta(meta, expected_run_id=run_id)
+
+
 class ReadOnlyArchive:
     """Non-mutating, POSIX-contained reader for a Review Archive."""
 
@@ -2243,8 +2340,9 @@ class ReadOnlyArchive:
         finally:
             os.close(root_fd)
 
-    def load_run(self, ref: str) -> ArchivedRun:
-        """Load one archived Review Run and materialize its responses."""
+    @contextmanager
+    def _open_run_dir_under_shared_lock(self, ref: str) -> Iterator[tuple[str, int]]:
+        """Resolve run reference and yield (run_id, run_fd) under shared archive .lock."""
         if not isinstance(ref, str) or not ref.strip():
             raise ReviewError("Run reference must be non-empty ('latest' or '<run_id>').")
         _reject_raw_session_ref(ref)
@@ -2284,32 +2382,37 @@ class ReadOnlyArchive:
                         msg = f"'latest' points to missing run: {run_id}" if ref == "latest" else f"Archived run not found: {run_id}"
                         raise ReviewError(msg)
                     try:
-                        raw_meta = _read_text_nofollow(
-                            run_fd,
-                            "meta.json",
-                            description=f"meta.json in {run_id}",
-                            allow_missing=False,
-                        )
-                        assert raw_meta is not None
-                        try:
-                            meta = json.loads(raw_meta)
-                        except json.JSONDecodeError as exc:
-                            raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
-                        reviewers_raw = _validate_run_meta_structure(meta, expected_run_id=run_id)
-                        responses = _materialize_responses(run_fd, run_id, reviewers_raw)
-
-                        return ArchivedRun(
-                            run_id=run_id,
-                            archive_dir=self._root / "runs" / run_id,
-                            meta=meta,
-                            responses=responses,
-                        )
+                        yield run_id, run_fd
                     finally:
                         os.close(run_fd)
                 finally:
                     os.close(runs_fd)
         finally:
             os.close(root_fd)
+
+    def load_run(self, ref: str) -> ArchivedRun:
+        """Load one archived Review Run and materialize its responses."""
+        with self._open_run_dir_under_shared_lock(ref) as (run_id, run_fd):
+            raw_meta = _read_text_nofollow(
+                run_fd,
+                "meta.json",
+                description=f"meta.json in {run_id}",
+                allow_missing=False,
+            )
+            assert raw_meta is not None
+            try:
+                meta = json.loads(raw_meta)
+            except json.JSONDecodeError as exc:
+                raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
+            reviewers_raw = _validate_run_meta_structure(meta, expected_run_id=run_id)
+            responses = _materialize_responses(run_fd, run_id, reviewers_raw)
+
+            return ArchivedRun(
+                run_id=run_id,
+                archive_dir=self._root / "runs" / run_id,
+                meta=meta,
+                responses=responses,
+            )
 
 
 class ActiveRun:
@@ -2324,12 +2427,16 @@ class ActiveRun:
         run_fd: int,
         run_lock_fd: int,
         extra_lock_fds: list[int] | None = None,
+        parent_run_id: str | None = None,
+        resumed_sessions: Mapping[str, str] | None = None,
     ) -> None:
         self._run_id = run_id
         self._archive_root = archive_root
         self._root_fd: int | None = root_fd
         self._run_fd: int | None = run_fd
         self._lock_fds: list[int] = [*(extra_lock_fds or []), run_lock_fd]
+        self._parent_run_id = parent_run_id
+        self._resumed_sessions: dict[str, str] = dict(resumed_sessions or {})
         self._state_lock = threading.Lock()
         self._closed = False
         self._committed = False
@@ -2341,6 +2448,14 @@ class ActiveRun:
     @property
     def run_dir(self) -> Path:
         return self._archive_root / "runs" / self._run_id
+
+    @property
+    def parent_run_id(self) -> str | None:
+        return self._parent_run_id
+
+    @property
+    def resumed_sessions(self) -> Mapping[str, str]:
+        return MappingProxyType(self._resumed_sessions)
 
     def _require_open_locked(self, *, for_write: bool = False) -> tuple[int, int]:
         if self._closed or self._root_fd is None or self._run_fd is None:
@@ -2476,6 +2591,11 @@ class ActiveRun:
                 validate_session_ids=True,
                 validate_response_files=True,
             )
+            if meta_copy.get("parent_run_id") != self._parent_run_id:
+                raise ReviewError(
+                    f"Inconsistent parent_run_id in commit metadata for {self._run_id}: "
+                    f"expected {self._parent_run_id!r}, got {meta_copy.get('parent_run_id')!r}."
+                )
             for rev in reviewers:
                 resp_file = rev.get("response_file")
                 if resp_file is None:
@@ -2597,6 +2717,27 @@ class ReviewArchive(ReadOnlyArchive):
         resolved_cwd, resolved_cache, git_root = _validate_workspace_hygiene(cwd, cache_dir)
         return cls(resolved_cache, cwd=resolved_cwd, git_root=git_root)
 
+    def resolve_resume_parent(self, run_ref: str) -> ResumeParent:
+        """Resolve 'latest' or '<run_id>' once using metadata only, returning pinned ResumeParent."""
+        with self._open_run_dir_under_shared_lock(run_ref) as (run_id, run_fd):
+            try:
+                run_st = os.fstat(run_fd)
+            except OSError as exc:
+                raise ReviewError(f"Failed to stat run directory {run_id}: {exc}") from exc
+            parsed = _read_resume_parent_meta(run_fd, run_id)
+            return ResumeParent(
+                run_id=parsed.run_id,
+                cwd=parsed.cwd,
+                mode=parsed.mode,
+                isolated=parsed.isolated,
+                _archive_root=self._root,
+                _run_dir_dev_ino=(run_st.st_dev, run_st.st_ino),
+                _reviewer_names=parsed.reviewer_names,
+                _resumable_reviewers=parsed.resumable_reviewers,
+                _sessions=parsed.sessions,
+                _profiles=parsed.profiles,
+            )
+
     @classmethod
     def record_attestation(
         cls,
@@ -2637,11 +2778,111 @@ class ReviewArchive(ReadOnlyArchive):
         finally:
             os.close(root_fd)
 
-    def _ensure_writable_layout(self) -> tuple[Path, Path]:
-        """Lazily create/tighten archive root, runs/, and locks/ to 0o700."""
-        root_fd = _ensure_writable_layout_fd(self._root)
-        os.close(root_fd)
-        return self._root / "runs", self._root / "locks"
+    def _allocate_active_run(
+        self,
+        *,
+        root_fd: int,
+        runs_fd: int,
+        locks_fd: int,
+        extra_lock_fds: list[int] | None = None,
+        parent_run_id: str | None = None,
+        resumed_sessions: Mapping[str, str] | None = None,
+    ) -> ActiveRun:
+        """Allocate a collision-safe run slot, acquire run-<run_id>.lock, and hand off ActiveRun."""
+        for _ in range(_MAX_RUN_ID_ALLOC_ATTEMPTS):
+            candidate_id = _validate_run_id(_new_run_id())
+            try:
+                os.lstat(candidate_id, dir_fd=runs_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise ReviewError(f"Failed to inspect run slot {candidate_id}: {exc}") from exc
+            else:
+                # Never create locks/run-<id>.lock for a pre-existing directory.
+                continue
+
+            lock_name = f"run-{candidate_id}.lock"
+            tmp_lock_name = f".tmp.{lock_name}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+            cand_lock_fds: list[int] = []
+            tmp_unlinked = False
+            linked = False
+            try:
+                cand_lock_fd = os.open(
+                    tmp_lock_name,
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=locks_fd,
+                )
+                cand_lock_fds.append(cand_lock_fd)
+                os.fchmod(cand_lock_fd, 0o600)
+                fcntl.flock(cand_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Publish lock_name already locked and marked non-owned until exclusive mkdir succeeds.
+                _write_all_fd(cand_lock_fd, _COLLISION_LOCK_MARKER)
+                os.fsync(cand_lock_fd)
+                os.link(tmp_lock_name, lock_name, src_dir_fd=locks_fd, dst_dir_fd=locks_fd)
+                linked = True
+                os.unlink(tmp_lock_name, dir_fd=locks_fd)
+                tmp_unlinked = True
+            except FileExistsError:
+                continue
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                raise ReviewError(f"Failed to prepare run lock {lock_name}: {exc}") from exc
+            finally:
+                if not tmp_unlinked:
+                    try:
+                        os.unlink(tmp_lock_name, dir_fd=locks_fd)
+                    except OSError:
+                        pass
+                if (not tmp_unlinked and linked) or (not linked):
+                    _release_lock_fds(cand_lock_fds)
+            cand_lock_fd = cand_lock_fds[0]
+
+            try:
+                os.mkdir(candidate_id, 0o700, dir_fd=runs_fd)
+            except FileExistsError:
+                _release_lock_fds(cand_lock_fds)
+                continue
+            except OSError as exc:
+                _release_lock_fds(cand_lock_fds)
+                raise ReviewError(f"Failed to create run directory {candidate_id}: {exc}") from exc
+
+            cand_run_fd: int | None = None
+            try:
+                os.ftruncate(cand_lock_fd, 0)
+                os.fsync(cand_lock_fd)
+                cand_run_fd = _open_dir_nofollow(
+                    runs_fd,
+                    candidate_id,
+                    description=f"run directory {candidate_id}",
+                    allow_missing=False,
+                )
+                assert cand_run_fd is not None
+                os.fchmod(cand_run_fd, 0o700)
+            except BaseException as exc:
+                if cand_run_fd is not None:
+                    try:
+                        os.close(cand_run_fd)
+                    except OSError:
+                        pass
+                _release_lock_fds(cand_lock_fds)
+                if isinstance(exc, OSError):
+                    raise ReviewError(f"Failed to finalize run lock {lock_name}: {exc}") from exc
+                raise
+
+            return ActiveRun(
+                run_id=candidate_id,
+                archive_root=self._root,
+                root_fd=root_fd,
+                run_fd=cand_run_fd,
+                run_lock_fd=cand_lock_fd,
+                extra_lock_fds=extra_lock_fds,
+                parent_run_id=parent_run_id,
+                resumed_sessions=resumed_sessions,
+            )
+
+        raise ReviewError(f"Failed to allocate unique run_id after {_MAX_RUN_ID_ALLOC_ATTEMPTS} attempts.")
 
     def open_new_run(self) -> ActiveRun:
         """Allocate a collision-safe run_id, hold run-<run_id>.lock, and return ActiveRun."""
@@ -2663,100 +2904,9 @@ class ReviewArchive(ReadOnlyArchive):
                 allow_missing=False,
             )
             assert runs_fd is not None and locks_fd is not None
-
-            for _ in range(_MAX_RUN_ID_ALLOC_ATTEMPTS):
-                candidate_id = _validate_run_id(_new_run_id())
-                try:
-                    os.lstat(candidate_id, dir_fd=runs_fd)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    raise ReviewError(f"Failed to inspect run slot {candidate_id}: {exc}") from exc
-                else:
-                    # Never create locks/run-<id>.lock for a pre-existing directory.
-                    continue
-
-                lock_name = f"run-{candidate_id}.lock"
-                tmp_lock_name = f".tmp.{lock_name}.{os.getpid()}.{uuid.uuid4().hex[:6]}"
-                cand_lock_fd: int | None = None
-                tmp_unlinked = False
-                linked = False
-                try:
-                    cand_lock_fd = os.open(
-                        tmp_lock_name,
-                        os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                        0o600,
-                        dir_fd=locks_fd,
-                    )
-                    os.fchmod(cand_lock_fd, 0o600)
-                    fcntl.flock(cand_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    # Publish lock_name already locked and marked non-owned until exclusive mkdir succeeds.
-                    _write_all_fd(cand_lock_fd, _COLLISION_LOCK_MARKER)
-                    os.fsync(cand_lock_fd)
-                    os.link(tmp_lock_name, lock_name, src_dir_fd=locks_fd, dst_dir_fd=locks_fd)
-                    linked = True
-                    os.unlink(tmp_lock_name, dir_fd=locks_fd)
-                    tmp_unlinked = True
-                except FileExistsError:
-                    continue
-                except BlockingIOError:
-                    continue
-                except OSError as exc:
-                    raise ReviewError(f"Failed to prepare run lock {lock_name}: {exc}") from exc
-                finally:
-                    if not tmp_unlinked:
-                        try:
-                            os.unlink(tmp_lock_name, dir_fd=locks_fd)
-                        except OSError:
-                            pass
-                    if not linked and cand_lock_fd is not None:
-                        _release_lock_fds([cand_lock_fd])
-                        cand_lock_fd = None
-                assert cand_lock_fd is not None
-
-                try:
-                    os.mkdir(candidate_id, 0o700, dir_fd=runs_fd)
-                except FileExistsError:
-                    _release_lock_fds([cand_lock_fd])
-                    continue
-                except OSError as exc:
-                    _release_lock_fds([cand_lock_fd])
-                    raise ReviewError(f"Failed to create run directory {candidate_id}: {exc}") from exc
-
-                cand_run_fd: int | None = None
-                try:
-                    os.ftruncate(cand_lock_fd, 0)
-                    os.fsync(cand_lock_fd)
-                    cand_run_fd = _open_dir_nofollow(
-                        runs_fd,
-                        candidate_id,
-                        description=f"run directory {candidate_id}",
-                        allow_missing=False,
-                    )
-                    assert cand_run_fd is not None
-                    os.fchmod(cand_run_fd, 0o700)
-                except BaseException as exc:
-                    if cand_run_fd is not None:
-                        try:
-                            os.close(cand_run_fd)
-                        except OSError:
-                            pass
-                    _release_lock_fds([cand_lock_fd])
-                    if isinstance(exc, OSError):
-                        raise ReviewError(f"Failed to finalize run lock {lock_name}: {exc}") from exc
-                    raise
-
-                active = ActiveRun(
-                    run_id=candidate_id,
-                    archive_root=self._root,
-                    root_fd=root_fd,
-                    run_fd=cand_run_fd,
-                    run_lock_fd=cand_lock_fd,
-                )
-                handed_off = True
-                return active
-
-            raise ReviewError(f"Failed to allocate unique run_id after {_MAX_RUN_ID_ALLOC_ATTEMPTS} attempts.")
+            active = self._allocate_active_run(root_fd=root_fd, runs_fd=runs_fd, locks_fd=locks_fd)
+            handed_off = True
+            return active
         finally:
             if locks_fd is not None:
                 try:
@@ -2769,6 +2919,171 @@ class ReviewArchive(ReadOnlyArchive):
                 except OSError:
                     pass
             if not handed_off:
+                try:
+                    os.close(root_fd)
+                except OSError:
+                    pass
+
+    def _revalidate_resume_parent_locked(
+        self,
+        runs_fd: int,
+        parent: ResumeParent,
+        expected_bindings: Mapping[str, str],
+    ) -> None:
+        """Re-verify parent run directory inode, meta.json, and selected sessions under lock."""
+        parent_run_fd = _open_dir_nofollow(
+            runs_fd,
+            parent.run_id,
+            description=f"parent run directory {parent.run_id}",
+            allow_missing=True,
+        )
+        if parent_run_fd is None:
+            raise ReviewError(f"Parent run {parent.run_id} no longer exists in archive {self._root}.")
+        try:
+            try:
+                st = os.fstat(parent_run_fd)
+            except OSError as exc:
+                raise ReviewError(f"Failed to stat parent run directory {parent.run_id}: {exc}") from exc
+            if (st.st_dev, st.st_ino) != parent._run_dir_dev_ino:
+                raise ReviewError(
+                    f"Parent run {parent.run_id} directory identity changed before lock acquisition."
+                )
+
+            parsed = _read_resume_parent_meta(parent_run_fd, parent.run_id)
+            if parsed.cwd != parent.cwd:
+                raise ReviewError(
+                    f"Parent run {parent.run_id} metadata drifted (cwd changed from {parent.cwd!r} to {parsed.cwd!r})."
+                )
+            if parsed.mode != parent.mode:
+                raise ReviewError(
+                    f"Parent run {parent.run_id} metadata drifted (mode changed from {parent.mode!r} to {parsed.mode!r})."
+                )
+            if parsed.isolated != parent.isolated:
+                raise ReviewError(
+                    f"Parent run {parent.run_id} metadata drifted (isolated changed from {parent.isolated} to {parsed.isolated})."
+                )
+
+            current_sessions = dict(parsed.sessions)
+            current_profiles = dict(parsed.profiles)
+            for rname, expected_sid in expected_bindings.items():
+                if rname not in parsed.reviewer_names:
+                    raise ReviewError(
+                        f"Parent run {parent.run_id} metadata drifted (reviewer {rname!r} removed)."
+                    )
+                if rname not in parsed.resumable_reviewers or current_sessions.get(rname) != expected_sid:
+                    raise ReviewError(
+                        f"Parent run {parent.run_id} session binding drifted for reviewer {rname!r}."
+                    )
+                if current_profiles.get(rname) != parent.reviewer_profile(rname):
+                    raise ReviewError(
+                        f"Parent run {parent.run_id} profile drifted for reviewer {rname!r}."
+                    )
+        finally:
+            os.close(parent_run_fd)
+
+    def open_resume_run(self, parent: ResumeParent, reviewers: Sequence[str]) -> ActiveRun:
+        """Acquire sorted unique session locks non-blockingly, re-validate parent, and open child run."""
+        if not isinstance(parent, ResumeParent):
+            raise ReviewError("parent must be a ResumeParent returned by resolve_resume_parent().")
+        if parent._archive_root != self._root:
+            raise ReviewError(
+                f"ResumeParent {parent.run_id} belongs to archive {parent._archive_root}, not {self._root}."
+            )
+        if str(self._cwd) != parent.cwd:
+            raise ReviewError(f"--resume cwd mismatch: current {self._cwd} != archived {parent.cwd}.")
+        if isinstance(reviewers, (str, bytes)) or not isinstance(reviewers, Sequence):
+            raise ReviewError("reviewers must be a non-empty sequence of reviewer names.")
+
+        selected: list[str] = []
+        seen: set[str] = set()
+        for rname in reviewers:
+            if not isinstance(rname, str) or not rname.strip():
+                raise ReviewError(f"Invalid reviewer name: {rname!r}")
+            if rname not in VALID_BACKENDS:
+                raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
+            if rname not in seen:
+                seen.add(rname)
+                selected.append(rname)
+        if not selected:
+            raise ReviewError("At least one reviewer must be specified for resume.")
+
+        parent_sessions = parent._session_map()
+        expected_bindings: dict[str, str] = {}
+        for rname in selected:
+            if not parent.has_reviewer(rname):
+                raise ReviewError(f"Reviewer {rname!r} was not part of archived run {parent.run_id}.")
+            if not parent.is_resumable(rname) or rname not in parent_sessions:
+                raise ReviewError(
+                    f"Reviewer {rname!r} failed or is not resumable in {parent.run_id}; start a fresh review instead."
+                )
+            expected_bindings[rname] = parent_sessions[rname]
+
+        lock_names = sorted({_session_lock_filename(rname, sid) for rname, sid in expected_bindings.items()})
+
+        root_fd = self._open_root_fd()
+        if root_fd is None:
+            raise ReviewError(f"Parent run {parent.run_id} no longer exists in archive {self._root}.")
+        runs_fd: int | None = None
+        locks_fd: int | None = None
+        session_lock_fds: list[int] = []
+        handed_off = False
+        try:
+            try:
+                os.fchmod(root_fd, 0o700)
+            except OSError as exc:
+                raise ReviewError(f"Failed to tighten permissions on archive root {self._root}: {exc}") from exc
+            runs_fd = _open_dir_nofollow(
+                root_fd,
+                "runs",
+                description="archive runs directory",
+                allow_missing=True,
+            )
+            if runs_fd is None:
+                raise ReviewError(f"Parent run {parent.run_id} no longer exists in archive {self._root}.")
+            try:
+                os.fchmod(runs_fd, 0o700)
+            except OSError as exc:
+                raise ReviewError(f"Failed to tighten permissions on archive runs directory: {exc}") from exc
+
+            locks_fd = _ensure_private_subdir_fd(root_fd, "locks", description="archive locks directory")
+            for lock_name in lock_names:
+                status, lfd = _try_lock_file_nonblocking(
+                    locks_fd,
+                    lock_name,
+                    create=True,
+                    description=f"session lock {lock_name}",
+                )
+                if status == "locked":
+                    raise ReviewError(
+                        f"Reviewer session is already locked by another active --resume process ({lock_name})."
+                    )
+                assert lfd is not None
+                session_lock_fds.append(lfd)
+
+            self._revalidate_resume_parent_locked(runs_fd, parent, expected_bindings)
+            active = self._allocate_active_run(
+                root_fd=root_fd,
+                runs_fd=runs_fd,
+                locks_fd=locks_fd,
+                extra_lock_fds=session_lock_fds,
+                parent_run_id=parent.run_id,
+                resumed_sessions=expected_bindings,
+            )
+            handed_off = True
+            return active
+        finally:
+            if locks_fd is not None:
+                try:
+                    os.close(locks_fd)
+                except OSError:
+                    pass
+            if runs_fd is not None:
+                try:
+                    os.close(runs_fd)
+                except OSError:
+                    pass
+            if not handed_off:
+                _release_lock_fds(session_lock_fds)
                 try:
                     os.close(root_fd)
                 except OSError:
@@ -3059,40 +3374,6 @@ class ReviewArchive(ReadOnlyArchive):
 
 
 # ---------------------------------------------------------------------------
-# Legacy Resume Lookup Helpers (retired in #6)
-# ---------------------------------------------------------------------------
-
-def resolve_run_ref(cache_dir: Path, run_ref: str) -> Path:
-    """Resolve `latest` or `<run_id>` to an existing archived run directory."""
-    _reject_raw_session_ref(run_ref)
-    if run_ref == "latest":
-        latest_link = cache_dir / "latest"
-        if not latest_link.is_symlink() and not latest_link.exists():
-            raise ReviewError("No archived 'latest' review run found.")
-        target = Path(os.path.realpath(latest_link))
-        if not (target / "meta.json").is_file():
-            raise ReviewError(f"'latest' points to missing or incomplete run: {target}")
-        return target
-
-    if "/" in run_ref or ".." in run_ref:
-        raise ReviewError(f"Invalid run_id: {run_ref}")
-    run_dir = cache_dir / "runs" / run_ref
-    if not (run_dir / "meta.json").is_file():
-        raise ReviewError(f"Archived run not found: {run_ref}")
-    return run_dir
-
-
-def load_run_meta(run_dir: Path) -> dict[str, Any]:
-    try:
-        data = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ReviewError(f"Failed to read meta.json in {run_dir}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise ReviewError(f"Corrupted meta.json in {run_dir}")
-    return data
-
-
-# ---------------------------------------------------------------------------
 # Argument Parsing & Orchestration
 # ---------------------------------------------------------------------------
 
@@ -3337,53 +3618,50 @@ def main(argv: list[str] | None = None) -> int:
 
     host = detect_host(args.host, os.environ)
     is_resume = cli.mode == "resume"
-    parent_meta: dict[str, Any] | None = None
-    parent_run_id: str | None = None
+    parent: ResumeParent | None = None
 
     if is_resume:
         if cli.target is None:
             raise ReviewError("--resume requires a non-empty value.")
-        parent_dir = resolve_run_ref(resolved_cache, cli.target)
-        parent_meta = load_run_meta(parent_dir)
-        parent_run_id = parent_meta["run_id"]
-        if str(resolved_cwd) != parent_meta["cwd"]:
+        parent = archive.resolve_resume_parent(cli.target)
+        parent_run_id = parent.run_id
+        if str(resolved_cwd) != parent.cwd:
             raise ReviewError(
-                f"--resume cwd mismatch: current {resolved_cwd} != archived {parent_meta['cwd']}."
+                f"--resume cwd mismatch: current {resolved_cwd} != archived {parent.cwd}."
             )
 
-        mode = parent_meta["mode"] if args.mode is None else args.mode
-        if args.mode is not None and args.mode != parent_meta["mode"]:
+        mode = parent.mode if args.mode is None else args.mode
+        if args.mode is not None and args.mode != parent.mode:
             raise ReviewError(
-                f"--resume --mode mismatch: passed {args.mode!r} != archived {parent_meta['mode']!r}."
+                f"--resume --mode mismatch: passed {args.mode!r} != archived {parent.mode!r}."
             )
 
-        saved_isolated = bool(parent_meta.get("isolated", False))
+        saved_isolated = parent.isolated
         isolated = saved_isolated if args.isolated is None else bool(args.isolated)
         if args.isolated is not None and isolated != saved_isolated:
             raise ReviewError(
                 f"--resume --isolated mismatch: passed {isolated} != archived {saved_isolated}."
             )
 
-        saved_by_name = {r["name"]: r for r in parent_meta.get("reviewers", [])}
-        resumable_names = [r["name"] for r in parent_meta.get("reviewers", []) if r.get("resumable") and r.get("session_id")]
+        resumable_names = list(parent.resumable_reviewers)
         if not resumable_names:
             raise ReviewError(f"Archived run {parent_run_id} has no resumable reviewer sessions.")
 
         req_raw = args.reviewer.strip()
         if req_raw in ("", "auto"):
-            if len(saved_by_name) > 1:
+            if len(parent.reviewer_names) > 1:
                 hints = " | ".join(
                     f"--reviewer {name} --resume {parent_run_id}" for name in resumable_names
                 )
                 raise ReviewError(
                     f"Parent run {parent_run_id} has multiple reviewers; specify --reviewer <name> or --reviewer all. Examples: {hints}"
                 )
-            only_name = next(iter(saved_by_name))
-            if not (saved_by_name[only_name].get("resumable") and saved_by_name[only_name].get("session_id")):
+            only_name = parent.reviewer_names[0]
+            if not parent.is_resumable(only_name):
                 raise ReviewError(f"Reviewer {only_name} in {parent_run_id} is not resumable.")
             selected_reviewers = [only_name]
         elif req_raw == "all":
-            skipped = [n for n in saved_by_name if n not in resumable_names]
+            skipped = [n for n in parent.reviewer_names if not parent.is_resumable(n)]
             if skipped:
                 _stderr_log(f"skipping non-resumable reviewer(s) from {parent_run_id}: {', '.join(skipped)}")
             selected_reviewers = resumable_names
@@ -3391,10 +3669,14 @@ def main(argv: list[str] | None = None) -> int:
             selected_reviewers = [r.strip() for r in req_raw.split(",") if r.strip()]
             if not selected_reviewers:
                 raise ReviewError("No valid reviewer specified.")
+            if len(set(selected_reviewers)) != len(selected_reviewers):
+                raise ReviewError("Duplicate reviewer names in --reviewer list.")
             for rname in selected_reviewers:
-                if rname not in saved_by_name:
+                if rname not in VALID_BACKENDS:
+                    raise ReviewError(f"Unknown reviewer {rname!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
+                if not parent.has_reviewer(rname):
                     raise ReviewError(f"Reviewer {rname!r} was not part of archived run {parent_run_id}.")
-                if not (saved_by_name[rname].get("resumable") and saved_by_name[rname].get("session_id")):
+                if not parent.is_resumable(rname):
                     raise ReviewError(
                         f"Reviewer {rname!r} failed or is non-resumable in {parent_run_id}; start a fresh review instead."
                     )
@@ -3402,7 +3684,7 @@ def main(argv: list[str] | None = None) -> int:
         # Profile inheritance/mismatch check for codex
         codex_saved_profile: str | None = None
         if "codex" in selected_reviewers:
-            codex_saved_profile = saved_by_name["codex"].get("profile")
+            codex_saved_profile = parent.reviewer_profile("codex")
             if args.profile is not None and args.profile != (codex_saved_profile or ""):
                 raise ReviewError(
                     f"--resume --profile mismatch for codex: passed {args.profile!r} != archived {(codex_saved_profile or '')!r}."
@@ -3497,36 +3779,18 @@ def main(argv: list[str] | None = None) -> int:
             isolated=isolated,
         )
 
-    # Acquire per-session locks for resume BEFORE creating new run dir
-    session_locks: list[SessionLock] = []
-    if is_resume and parent_meta is not None:
-        _, locks_dir = archive._ensure_writable_layout()
-        saved_by_name = {r["name"]: r for r in parent_meta.get("reviewers", [])}
+    run_cm = (
+        archive.open_resume_run(parent, selected_reviewers)
+        if is_resume and parent is not None
+        else archive.open_new_run()
+    )
+    with run_cm as active_run:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, _signal_handler)
+            signal.signal(signal.SIGTERM, _signal_handler)
         try:
-            for rname in selected_reviewers:
-                sid = str(saved_by_name[rname]["session_id"])
-                lock = SessionLock(locks_dir, rname, sid)
-                lock.__enter__()
-                session_locks.append(lock)
-        except Exception:
-            for lock in reversed(session_locks):
-                lock.__exit__(None, None, None)
-            raise
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGINT, _signal_handler)
-        signal.signal(signal.SIGTERM, _signal_handler)
-
-    try:
-        saved_sessions = (
-            {r["name"]: str(r["session_id"]) for r in parent_meta.get("reviewers", []) if r.get("session_id")}
-            if is_resume and parent_meta is not None
-            else {}
-        )
-
-        with archive.open_new_run() as active_run:
             active_run.write_text("request.md", proposal_text.strip() + "\n")
             active_run.write_text("payload.md", assembled_prompt)
 
@@ -3545,7 +3809,7 @@ def main(argv: list[str] | None = None) -> int:
                     profile=effective_codex_profile if rname == "codex" else None,
                     isolated=isolated,
                     timeout=args.timeout,
-                    session_id=saved_sessions.get(rname) if is_resume else None,
+                    session_id=active_run.resumed_sessions.get(rname) if is_resume else None,
                     mode=mode,
                     is_resume=is_resume,
                     cli_version=spec["cli_version"],
@@ -3563,30 +3827,28 @@ def main(argv: list[str] | None = None) -> int:
                 "mode": mode,
                 "focus": args.focus,
                 "isolated": isolated,
-                "parent_run_id": parent_run_id,
+                "parent_run_id": active_run.parent_run_id,
                 "git_coverage": git_coverage,
                 "reviewers": reviewer_results,
             }
             any_resumable = any(r.get("resumable") for r in reviewer_results)
             archived_run = active_run.commit(meta, update_latest=any_resumable)
+        finally:
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGINT, prev_sigint)
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
-        if args.json:
-            print(json.dumps(format_json_report(archived_run, include_archive_dir=True), ensure_ascii=False, indent=2))
-        else:
-            print(format_markdown_report(archived_run), end="")
+    if args.json:
+        print(json.dumps(format_json_report(archived_run, include_archive_dir=True), ensure_ascii=False, indent=2))
+    else:
+        print(format_markdown_report(archived_run), end="")
 
-        ok_count = sum(1 for r in reviewer_results if r["status"] in ("ok", "ok_with_warnings"))
-        if ok_count == len(reviewer_results):
-            return 0
-        if ok_count > 0:
-            return 2
-        return 1
-    finally:
-        if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
-        for lock in reversed(session_locks):
-            lock.__exit__(None, None, None)
+    ok_count = sum(1 for r in reviewer_results if r["status"] in ("ok", "ok_with_warnings"))
+    if ok_count == len(reviewer_results):
+        return 0
+    if ok_count > 0:
+        return 2
+    return 1
 
 
 if __name__ == "__main__":

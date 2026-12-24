@@ -30,11 +30,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REVIEW_PY = REPO_ROOT / "skills" / "cross-ai-review" / "scripts" / "review.py"
 INSTALL_SH = REPO_ROOT / "install.sh"
 
-_spec = importlib.util.spec_from_file_location("cross_ai_review", REVIEW_PY)
-assert _spec is not None and _spec.loader is not None
-review = importlib.util.module_from_spec(_spec)
-sys.modules["cross_ai_review"] = review
-_spec.loader.exec_module(review)
+if "cross_ai_review" in sys.modules:
+    review = sys.modules["cross_ai_review"]
+else:
+    _spec = importlib.util.spec_from_file_location("cross_ai_review", REVIEW_PY)
+    assert _spec is not None and _spec.loader is not None
+    review = importlib.util.module_from_spec(_spec)
+    sys.modules["cross_ai_review"] = review
+    _spec.loader.exec_module(review)
 
 
 VALID_FIVE_SECTION_REVIEW = """## Verdict
@@ -685,8 +688,9 @@ sys.exit(1)
             with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
                 # Raw <reviewer>:<session_id> rejected
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as raw_ctx:
                         review.main(["--host", "agy", "--cwd", str(cwd), "--cache-dir", str(cache), "--resume", "codex:codex-s-1"])
+                    self.assertIn("disabled", str(raw_ctx.exception))
 
                 # Partial failure: codex ok, claude fails -> exit 2
                 with mock.patch("sys.stdin", io.StringIO("Initial plan")):
@@ -697,29 +701,33 @@ sys.exit(1)
 
                 # Multi-reviewer latest without --reviewer rejects
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as multi_ctx:
                         review.main(["--host", "agy", "--cwd", str(cwd), "--cache-dir", str(cache), "--resume", "latest"])
+                    self.assertIn("multiple reviewers", str(multi_ctx.exception))
 
                 # Explicit failed reviewer rejects (never converts to new session)
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as fail_ctx:
                         review.main(
                             ["--host", "agy", "--reviewer", "claude", "--cwd", str(cwd), "--cache-dir", str(cache), "--resume", "latest"]
                         )
+                    self.assertIn("non-resumable", str(fail_ctx.exception))
 
                 # cwd mismatch rejects
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as cwd_ctx:
                         review.main(
                             ["--host", "agy", "--reviewer", "codex", "--cwd", str(other_cwd), "--cache-dir", str(cache), "--resume", "latest"]
                         )
+                    self.assertIn("cwd mismatch", str(cwd_ctx.exception))
 
                 # mode mismatch rejects
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as mode_ctx:
                         review.main(
                             ["--host", "agy", "--reviewer", "codex", "--mode", "code", "--cwd", str(cwd), "--cache-dir", str(cache), "--resume", "latest"]
                         )
+                    self.assertIn("--mode mismatch", str(mode_ctx.exception))
 
                 # --reviewer all skips failed claude and resumes codex only
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
@@ -770,7 +778,7 @@ print(json.dumps({{
 
                 # Flipping --no-isolated on resume must fail
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as iso_ctx:
                         review.main(
                             [
                                 "--host",
@@ -784,6 +792,7 @@ print(json.dumps({{
                                 cl_run_id,
                             ]
                         )
+                    self.assertIn("--isolated mismatch", str(iso_ctx.exception))
 
                 # Omitting --isolated inherits --restricted
                 with mock.patch("sys.stdin", io.StringIO("Followup")):
@@ -822,7 +831,7 @@ print(json.dumps({{
                         )
                 ds_run_id = json.loads(buf_ds.getvalue())["run_id"]
                 with mock.patch("sys.stdin", io.StringIO("Mismatch profile")):
-                    with self.assertRaises(review.ReviewError):
+                    with self.assertRaises(review.ReviewError) as prof_ctx:
                         review.main(
                             [
                                 "--host",
@@ -837,6 +846,7 @@ print(json.dumps({{
                                 ds_run_id,
                             ]
                         )
+                    self.assertIn("--profile mismatch", str(prof_ctx.exception))
                 with mock.patch("sys.stdin", io.StringIO("Inherit profile")):
                     self.assertEqual(
                         review.main(["--host", "agy", "--cwd", str(cwd), "--cache-dir", str(cache), "--resume", ds_run_id]),
@@ -851,25 +861,35 @@ print(json.dumps({{
                 self.assertLess(last_codex_argv.index("-p"), last_codex_argv.index("resume"))
                 self.assertEqual(last_codex_argv[last_codex_argv.index("-p") + 1], "deepseek")
 
-                # Concurrent session lock contention test using separate subprocess
+                # Concurrent session lock contention via real cross-process open_resume_run (readiness pipe)
                 holder = subprocess.Popen(
                     [
                         sys.executable,
                         "-c",
                         f"""
-import fcntl, os, time
-fd = os.open({str(cache / 'locks')!r} + '/codex-' + __import__('hashlib').sha256(b'codex-s-1').hexdigest()[:16] + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-print('LOCKED', flush=True)
-time.sleep(5)
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cross_ai_review", {str(REVIEW_PY)!r})
+mod = importlib.util.module_from_spec(spec)
+sys.modules["cross_ai_review"] = mod
+spec.loader.exec_module(mod)
+archive = mod.ReviewArchive.open({str(cwd)!r}, {str(cache)!r})
+parent = archive.resolve_resume_parent({ds_run_id!r})
+with archive.open_resume_run(parent, ["codex"]) as active:
+    print(f"HELD:{{active.run_id}}", flush=True)
+    sys.stdin.readline()
 """,
                     ],
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                 )
                 try:
                     assert holder.stdout is not None
-                    self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                    ready = holder.stdout.readline().strip()
+                    if not ready.startswith("HELD:"):
+                        _fail_on_child_error(self, holder, f"Child failed to acquire resume lock (got {ready!r})")
+                    runs_during_hold = sorted(p.name for p in (cache / "runs").iterdir())
                     with mock.patch("sys.stdin", io.StringIO("Concurrent resume")):
                         with self.assertRaises(review.ReviewError) as lctx:
                             review.main(
@@ -887,13 +907,9 @@ time.sleep(5)
                                 ]
                             )
                         self.assertIn("locked", str(lctx.exception).lower())
-
-                    # Prune with keep-days=0 skips latest AND skips cl_run_id? Let's hold cl-iso-1 lock specifically and prune!
+                    self.assertEqual(sorted(p.name for p in (cache / "runs").iterdir()), runs_during_hold)
                 finally:
-                    holder.terminate()
-                    holder.wait(timeout=5)
-                    if holder.stdout is not None:
-                        holder.stdout.close()
+                    _release_lock_holder(self, holder)
 
     def test_index_malformed_recovery_and_prune_respects_latest_and_active_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
