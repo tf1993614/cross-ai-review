@@ -92,10 +92,6 @@ REFUSAL_WITHOUT_HEADINGS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"as an ai\b.*\bcannot", re.IGNORECASE),
 )
 
-_ACTIVE_PGIDS_LOCK = threading.Lock()
-_ACTIVE_PGIDS: set[int] = set()
-_INTERRUPTED = threading.Event()
-
 
 class ReviewError(Exception):
     """Domain or CLI validation failure carrying process exit code."""
@@ -992,34 +988,328 @@ def evaluate_review_result(
 # Process Group Execution, Heartbeat, Signals & Runner
 # ---------------------------------------------------------------------------
 
-def _terminate_pgid(pgid: int, grace_sec: float = 5.0) -> None:
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except OSError:
-        return
-    deadline = time.monotonic() + grace_sec
-    while time.monotonic() < deadline:
+def _terminate_pgid(
+    pgid: int,
+    *,
+    proc: subprocess.Popen[Any] | None = None,
+    grace_sec: float = 5.0,
+    kill_wait_sec: float = 3.0,
+) -> None:
+    """Terminate a child process group with SIGTERM -> grace -> SIGKILL and bounded waits."""
+
+    def _reap_bounded(timeout_sec: float) -> bool:
+        if proc is None or proc.poll() is not None:
+            return True
+        if timeout_sec <= 0:
+            return proc.poll() is not None
+        try:
+            proc.wait(timeout=timeout_sec)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
+    def _pgid_gone() -> bool:
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
+            return False
+        except (ProcessLookupError, OSError):
+            return True
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        _reap_bounded(kill_wait_sec)
+        return
+
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while True:
+        remaining = deadline - time.monotonic()
+        reaped = _reap_bounded(min(0.05, max(0.0, remaining)))
+        if reaped and _pgid_gone():
             return
-        except OSError:
-            return
-        time.sleep(0.1)
+        if remaining <= 0:
+            break
+        if reaped:
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         pass
 
+    kill_deadline = time.monotonic() + max(0.0, kill_wait_sec)
+    while True:
+        remaining = kill_deadline - time.monotonic()
+        reaped = _reap_bounded(min(0.05, max(0.0, remaining)))
+        if reaped and _pgid_gone():
+            return
+        if remaining <= 0:
+            return
+        if reaped:
+            time.sleep(min(0.02, max(0.0, kill_deadline - time.monotonic())))
 
-def _signal_handler(signum: int, frame: Any) -> None:
-    _INTERRUPTED.set()
-    with _ACTIVE_PGIDS_LOCK:
-        pgids = list(_ACTIVE_PGIDS)
-    for pgid in pgids:
-        _terminate_pgid(pgid, grace_sec=2.0)
+
+class _InvocationLifecycle:
+    """Per-invocation lock-free signal cancellation flag and active process-group registry."""
+
+    def __init__(self, *, cancel_event: threading.Event | None = None) -> None:
+        self._cancel_event: threading.Event | None = cancel_event
+        self._signal_interrupted: bool = False
+        self._signal_num: int | None = None
+        self._pgids_lock = threading.Lock()
+        self._active_pgids: set[int] = set()
+
+    def handle_signal(self, signum: int, frame: Any) -> None:
+        """Async-signal-safe, lock-free POSIX signal handler."""
+        if self._signal_num is None:
+            self._signal_num = signum
+        self._signal_interrupted = True
+
+    def is_cancelled(self) -> bool:
+        return self._signal_interrupted or (
+            self._cancel_event is not None and self._cancel_event.is_set()
+        )
+
+    def cancellation_reason(self) -> str:
+        if self._signal_interrupted:
+            if self._signal_num is None:
+                return "Interrupted by parent signal"
+            try:
+                sig_name = signal.Signals(self._signal_num).name
+            except ValueError:
+                sig_name = str(self._signal_num)
+            return f"Interrupted by parent signal ({sig_name})"
+        return "Cancelled by caller"
+
+    def cancellation_exit_code(self) -> int:
+        if self._signal_interrupted and self._signal_num is not None:
+            return -int(self._signal_num)
+        return -int(signal.SIGINT)
+
+    def register_pgid(self, pgid: int) -> None:
+        with self._pgids_lock:
+            self._active_pgids.add(pgid)
+
+    def discard_pgid(self, pgid: int) -> None:
+        with self._pgids_lock:
+            self._active_pgids.discard(pgid)
+
+    def terminate_active_pgids(self, *, grace_sec: float = 2.0) -> None:
+        with self._pgids_lock:
+            pgids = list(self._active_pgids)
+        for pgid in pgids:
+            _terminate_pgid(pgid, grace_sec=grace_sec)
+
+    @contextmanager
+    def install_signal_handlers(self) -> Iterator[None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        try:
+            signal.signal(signal.SIGINT, self.handle_signal)
+            signal.signal(signal.SIGTERM, self.handle_signal)
+            yield
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+@dataclass(frozen=True)
+class _ReviewerRunContext:
+    """Immutable per-reviewer metadata and artifact filenames for outcome construction."""
+
+    reviewer: str
+    requested_model: str | None
+    profile: str | None
+    effort: str | None
+    isolated: bool
+    cli_version: str
+    smoke_attested: bool
+    mode: str
+    is_resume: bool
+    raw_file: str
+    stderr_file: str
+    response_file: str
+
+
+@dataclass(frozen=True)
+class _ProcessExecution:
+    """Normalized child execution result across spawn error, cancel, timeout, and exit."""
+
+    kind: Literal["completed", "cancelled", "timeout", "spawn_error"]
+    exit_code: int
+    duration_sec: float
+    error_detail: str | None = None
+    spawned: bool = True
+
+
+def _failed_backend_output(error_detail: str) -> ParsedBackendOutput:
+    """Build a failed ParsedBackendOutput for non-completed execution paths."""
+    return ParsedBackendOutput(
+        text="",
+        session_id=None,
+        execution_ok=False,
+        repo_verification="unverified",
+        actual_model=None,
+        error_detail=error_detail,
+    )
+
+
+def _build_reviewer_outcome(
+    ctx: _ReviewerRunContext,
+    parsed: ParsedBackendOutput,
+    *,
+    exit_code: int,
+    duration_sec: float,
+    active_run: "ActiveRun",
+) -> "ReviewerOutcome":
+    """Evaluate backend output and construct the canonical ReviewerOutcome."""
+    verdict = evaluate_review_result(parsed, is_resume=ctx.is_resume, mode=ctx.mode)
+
+    saved_resp_name: str | None = None
+    if parsed.text.strip():
+        active_run.write_text(ctx.response_file, parsed.text.strip() + "\n")
+        saved_resp_name = ctx.response_file
+
+    return ReviewerOutcome(
+        name=ctx.reviewer,
+        status=verdict["status"],
+        execution_ok=verdict["execution_ok"],
+        review_valid=verdict["review_valid"],
+        repo_verification=verdict["repo_verification"],
+        resumable=verdict["resumable"],
+        validity_warnings=tuple(verdict["validity_warnings"]),
+        requested_model=ctx.requested_model,
+        actual_model=parsed.actual_model,
+        profile=ctx.profile,
+        effort=ctx.effort,
+        isolated=ctx.isolated if ctx.reviewer == "claude" else None,
+        cli_version=ctx.cli_version,
+        smoke_attested=ctx.smoke_attested,
+        session_id=parsed.session_id,
+        duration_sec=duration_sec,
+        exit_code=exit_code,
+        response_file=saved_resp_name,
+        raw_file=ctx.raw_file,
+        stderr_file=ctx.stderr_file,
+        error=parsed.error_detail if verdict["status"] == "error" else None,
+    )
+
+
+def _execute_reviewer_process(
+    *,
+    reviewer: str,
+    adapter: BaseAdapter,
+    child_env: dict[str, str],
+    resolved_cwd: Path,
+    active_run: "ActiveRun",
+    cmd: list[str],
+    raw_name: str,
+    stderr_name: str,
+    cli_version: str,
+    timeout: int,
+    lifecycle: _InvocationLifecycle,
+) -> _ProcessExecution:
+    """Run one reviewer child process with isolated stdio files and pgid lifecycle cleanup."""
+    if lifecycle.is_cancelled():
+        return _ProcessExecution(
+            kind="cancelled",
+            exit_code=lifecycle.cancellation_exit_code(),
+            duration_sec=0.0,
+            error_detail=lifecycle.cancellation_reason(),
+            spawned=False,
+        )
+
+    started = time.monotonic()
+    _stderr_log(f"starting {reviewer} ({cli_version})...")
+
+    stdin_fh: BinaryIO | None = None
+    raw_fh: BinaryIO | None = None
+    err_fh: BinaryIO | None = None
+    proc: subprocess.Popen[Any] | None = None
+    pgid: int | None = None
+
+    try:
+        raw_fh = active_run.open_binary_writer(raw_name)
+        err_fh = active_run.open_binary_writer(stderr_name)
+        if adapter.uses_stdin_file:
+            stdin_fh = active_run.open_binary_reader("payload.md")
+            stdin_arg: Any = stdin_fh
+        else:
+            stdin_arg = subprocess.DEVNULL
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(resolved_cwd),
+                stdin=stdin_arg,
+                stdout=raw_fh,
+                stderr=err_fh,
+                env=child_env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return _ProcessExecution(
+                kind="spawn_error",
+                exit_code=1,
+                duration_sec=round(time.monotonic() - started, 2),
+                error_detail=f"Failed to spawn {reviewer}: {exc}",
+                spawned=False,
+            )
+
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            pgid = proc.pid
+        lifecycle.register_pgid(pgid)
+
+        next_heartbeat = started + HEARTBEAT_INTERVAL_SEC
+        deadline = started + timeout
+
+        while True:
+            ret = proc.poll()
+            if lifecycle.is_cancelled():
+                _terminate_pgid(pgid, proc=proc, grace_sec=2.0)
+                return _ProcessExecution(
+                    kind="cancelled",
+                    exit_code=lifecycle.cancellation_exit_code(),
+                    duration_sec=round(time.monotonic() - started, 2),
+                    error_detail=lifecycle.cancellation_reason(),
+                )
+            if ret is not None:
+                return _ProcessExecution(
+                    kind="completed",
+                    exit_code=ret,
+                    duration_sec=round(time.monotonic() - started, 2),
+                )
+            now = time.monotonic()
+            if now >= deadline:
+                _stderr_log(f"{reviewer} timed out after {timeout}s; terminating process group {pgid}...")
+                _terminate_pgid(pgid, proc=proc, grace_sec=5.0)
+                return _ProcessExecution(
+                    kind="timeout",
+                    exit_code=124,
+                    duration_sec=round(time.monotonic() - started, 2),
+                    error_detail=f"{reviewer} timed out after {timeout}s",
+                )
+            if now >= next_heartbeat:
+                elapsed = int(now - started)
+                _stderr_log(f"{reviewer} still running ({elapsed}s)...")
+                next_heartbeat = now + HEARTBEAT_INTERVAL_SEC
+            time.sleep(min(0.1, max(0.01, deadline - now)))
+    finally:
+        if pgid is not None:
+            if proc is not None and proc.poll() is None:
+                _terminate_pgid(pgid, proc=proc, grace_sec=2.0)
+            lifecycle.discard_pgid(pgid)
+        for fh in (stdin_fh, raw_fh, err_fh):
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
 
 
 def run_single_reviewer(
@@ -1041,53 +1331,30 @@ def run_single_reviewer(
     is_resume: bool,
     cli_version: str,
     smoke_attested: bool,
-    cancel_event: threading.Event | None = None,
+    lifecycle: _InvocationLifecycle,
 ) -> "ReviewerOutcome":
-    """Execute one backend CLI safely with independent stdin/stdout/stderr files and pgid cleanup."""
+    """Execute one backend CLI safely and emit its outcome through one unified pipeline."""
     raw_ext = "jsonl" if reviewer == "codex" else "json"
     raw_name = f"raw-{reviewer}.{raw_ext}"
     stderr_name = f"stderr-{reviewer}.log"
     out_msg_name = f"last-{reviewer}.md"
-    response_name = f"response-{reviewer}.md"
+    ctx = _ReviewerRunContext(
+        reviewer=reviewer,
+        requested_model=model,
+        profile=profile,
+        effort=effort,
+        isolated=isolated,
+        cli_version=cli_version,
+        smoke_attested=smoke_attested,
+        mode=mode,
+        is_resume=is_resume,
+        raw_file=raw_name,
+        stderr_file=stderr_name,
+        response_file=f"response-{reviewer}.md",
+    )
     raw_path = active_run.artifact_path(raw_name)
     stderr_path = active_run.artifact_path(stderr_name)
     out_msg_path = active_run.artifact_path(out_msg_name)
-
-    def _is_cancelled() -> bool:
-        return _INTERRUPTED.is_set() or (cancel_event is not None and cancel_event.is_set())
-
-    def _failure_outcome(err_msg: str, exit_code: int, *, duration_sec: float) -> "ReviewerOutcome":
-        return ReviewerOutcome(
-            name=reviewer,
-            status="error",
-            execution_ok=False,
-            review_valid="invalid",
-            repo_verification="unverified",
-            resumable=False,
-            validity_warnings=(err_msg,),
-            requested_model=model,
-            actual_model=None,
-            profile=profile,
-            effort=effort,
-            isolated=isolated if reviewer == "claude" else None,
-            cli_version=cli_version,
-            smoke_attested=smoke_attested,
-            session_id=None,
-            duration_sec=duration_sec,
-            exit_code=exit_code,
-            response_file=None,
-            raw_file=raw_name,
-            stderr_file=stderr_name,
-            error=err_msg,
-        )
-
-    def _cancelled_outcome(exit_code: int, *, duration_sec: float) -> "ReviewerOutcome":
-        reason = "Interrupted by parent signal" if _INTERRUPTED.is_set() else "Cancelled by caller"
-        return _failure_outcome(reason, exit_code, duration_sec=duration_sec)
-
-    if _is_cancelled():
-        return _cancelled_outcome(-2, duration_sec=0.0)
-
     cmd = adapter.build_command(
         bin_path=bin_path,
         resolved_cwd=resolved_cwd,
@@ -1101,128 +1368,38 @@ def run_single_reviewer(
         session_id=session_id,
     )
 
-    started = time.monotonic()
-    _stderr_log(f"starting {reviewer} ({cli_version})...")
-
-    timed_out = False
-    rc = 1
-    stdin_fh = None
-    raw_fh = None
-    err_fh = None
-    pgid: int | None = None
-
-    try:
-        raw_fh = active_run.open_binary_writer(raw_name)
-        err_fh = active_run.open_binary_writer(stderr_name)
-        if adapter.uses_stdin_file:
-            stdin_fh = active_run.open_binary_reader("payload.md")
-            stdin_arg: Any = stdin_fh
-        else:
-            stdin_arg = subprocess.DEVNULL
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(resolved_cwd),
-            stdin=stdin_arg,
-            stdout=raw_fh,
-            stderr=err_fh,
-            env=child_env,
-            start_new_session=True,
-        )
-        pgid = os.getpgid(proc.pid)
-        with _ACTIVE_PGIDS_LOCK:
-            _ACTIVE_PGIDS.add(pgid)
-
-        next_heartbeat = started + HEARTBEAT_INTERVAL_SEC
-        deadline = started + timeout
-
-        while True:
-            ret = proc.poll()
-            if ret is not None:
-                rc = ret
-                break
-            now = time.monotonic()
-            if _is_cancelled():
-                _terminate_pgid(pgid, grace_sec=2.0)
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
-                rc = -2
-                break
-            if now >= deadline:
-                timed_out = True
-                _stderr_log(f"{reviewer} timed out after {timeout}s; terminating process group {pgid}...")
-                _terminate_pgid(pgid, grace_sec=5.0)
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                rc = 124
-                break
-            if now >= next_heartbeat:
-                elapsed = int(now - started)
-                _stderr_log(f"{reviewer} still running ({elapsed}s)...")
-                next_heartbeat = now + HEARTBEAT_INTERVAL_SEC
-            time.sleep(0.2)
-    except OSError as exc:
-        duration = round(time.monotonic() - started, 2)
-        return _failure_outcome(f"Failed to spawn {reviewer}: {exc}", 1, duration_sec=duration)
-    finally:
-        if pgid is not None:
-            with _ACTIVE_PGIDS_LOCK:
-                _ACTIVE_PGIDS.discard(pgid)
-        for fh in (stdin_fh, raw_fh, err_fh):
-            if fh is not None:
-                try:
-                    fh.close()
-                except OSError:
-                    pass
-
-    duration = round(time.monotonic() - started, 2)
-    _stderr_log(f"{reviewer} finished in {duration}s (rc={rc}).")
-
-    if timed_out:
-        return _failure_outcome(f"{reviewer} timed out after {timeout}s", rc, duration_sec=duration)
-
-    if _is_cancelled():
-        return _cancelled_outcome(rc, duration_sec=duration)
-
-    parsed = adapter.parse_output(
-        rc=rc,
-        raw_path=raw_path,
-        stderr_path=stderr_path,
-        out_msg_path=out_msg_path,
-    )
-    verdict = evaluate_review_result(parsed, is_resume=is_resume, mode=mode)
-
-    saved_resp_name: str | None = None
-    if parsed.text.strip():
-        active_run.write_text(response_name, parsed.text.strip() + "\n")
-        saved_resp_name = response_name
-
-    return ReviewerOutcome(
-        name=reviewer,
-        status=verdict["status"],
-        execution_ok=verdict["execution_ok"],
-        review_valid=verdict["review_valid"],
-        repo_verification=verdict["repo_verification"],
-        resumable=verdict["resumable"],
-        validity_warnings=tuple(verdict["validity_warnings"]),
-        requested_model=model,
-        actual_model=parsed.actual_model,
-        profile=profile,
-        effort=effort,
-        isolated=isolated if reviewer == "claude" else None,
+    exec_res = _execute_reviewer_process(
+        reviewer=reviewer,
+        adapter=adapter,
+        child_env=child_env,
+        resolved_cwd=resolved_cwd,
+        active_run=active_run,
+        cmd=cmd,
+        raw_name=raw_name,
+        stderr_name=stderr_name,
         cli_version=cli_version,
-        smoke_attested=smoke_attested,
-        session_id=parsed.session_id,
-        duration_sec=duration,
-        exit_code=rc,
-        response_file=saved_resp_name,
-        raw_file=raw_name,
-        stderr_file=stderr_name,
-        error=parsed.error_detail if verdict["status"] == "error" else None,
+        timeout=timeout,
+        lifecycle=lifecycle,
+    )
+    if exec_res.spawned:
+        _stderr_log(f"{reviewer} finished in {exec_res.duration_sec}s (rc={exec_res.exit_code}).")
+
+    if exec_res.kind == "completed":
+        parsed = adapter.parse_output(
+            rc=exec_res.exit_code,
+            raw_path=raw_path,
+            stderr_path=stderr_path,
+            out_msg_path=out_msg_path,
+        )
+    else:
+        parsed = _failed_backend_output(exec_res.error_detail or "Execution failed")
+
+    return _build_reviewer_outcome(
+        ctx,
+        parsed,
+        exit_code=exec_res.exit_code,
+        duration_sec=exec_res.duration_sec,
+        active_run=active_run,
     )
 
 
@@ -3811,9 +3988,19 @@ def run_review(
     env: Mapping[str, str] | None = None,
     cancel_event: threading.Event | None = None,
     _prepared: _PreparedReview | None = None,
+    _lifecycle: _InvocationLifecycle | None = None,
 ) -> ReviewRunResult:
     """Execute a new or resumed Review Run programmatically without stdin/stdout/signal side effects."""
     effective_env = os.environ if env is None else env
+    if _lifecycle is None:
+        lifecycle = _InvocationLifecycle(cancel_event=cancel_event)
+    else:
+        if not isinstance(_lifecycle, _InvocationLifecycle):
+            raise ReviewError("_lifecycle must be an _InvocationLifecycle instance.")
+        if cancel_event is not None and _lifecycle._cancel_event is not cancel_event:
+            raise ReviewError("_lifecycle does not match the supplied cancel_event.")
+        lifecycle = _lifecycle
+
     if _prepared is None:
         prepared = _preflight_review(request, env=effective_env)
     else:
@@ -3871,11 +4058,14 @@ def run_review(
                 is_resume=prepared.is_resume,
                 cli_version=spec.cli_version,
                 smoke_attested=spec.smoke_attested,
-                cancel_event=cancel_event,
+                lifecycle=lifecycle,
             )
 
-        with ThreadPoolExecutor(max_workers=len(prepared.selected_reviewers)) as pool:
-            outcomes = tuple(pool.map(_invoke, prepared.selected_reviewers))
+        try:
+            with ThreadPoolExecutor(max_workers=len(prepared.selected_reviewers)) as pool:
+                outcomes = tuple(pool.map(_invoke, prepared.selected_reviewers))
+        finally:
+            lifecycle.terminate_active_pgids(grace_sec=2.0)
 
         meta: dict[str, Any] = {
             "run_id": active_run.run_id,
@@ -4142,17 +4332,9 @@ def main(argv: list[str] | None = None) -> int:
     proposal_text = read_proposal_input(args.input_file)
     request = replace(base_request, proposal=proposal_text)
 
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGINT, _signal_handler)
-        signal.signal(signal.SIGTERM, _signal_handler)
-    try:
-        run_result = run_review(request, env=os.environ, _prepared=prepared)
-    finally:
-        if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
+    lifecycle = _InvocationLifecycle()
+    with lifecycle.install_signal_handlers():
+        run_result = run_review(request, env=os.environ, _prepared=prepared, _lifecycle=lifecycle)
 
     if args.json:
         print(
