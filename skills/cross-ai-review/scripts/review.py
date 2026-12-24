@@ -1717,46 +1717,61 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# Mutually exclusive explicit CLI mode flags: (flag_name, argparse_attr, mode_name).
-# Adding a new CLI mode (e.g. --check-backends) requires adding its flag to
-# _build_arg_parser() and appending one entry here.
-CLI_MODE_FLAGS: tuple[tuple[str, str, str], ...] = (
-    ("--list", "list", "list"),
-    ("--show", "show", "show"),
-    ("--prune", "prune", "prune"),
-    ("--resume", "resume", "resume"),
+@dataclass(frozen=True)
+class _CliModeSpec:
+    flag: str
+    attr: str
+    mode: str
+
+
+@dataclass(frozen=True)
+class CliModeSelection:
+    mode: str
+    target: str | None = None
+
+
+# Mutually exclusive explicit CLI mode flags. Adding a new CLI mode (such as
+# `--check-backends`) requires adding its flag to _build_arg_parser() and
+# appending one _CliModeSpec entry here.
+CLI_MODE_FLAGS: tuple[_CliModeSpec, ...] = (
+    _CliModeSpec("--list", "list", "list"),
+    _CliModeSpec("--show", "show", "show"),
+    _CliModeSpec("--prune", "prune", "prune"),
+    _CliModeSpec("--resume", "resume", "resume"),
 )
 
 
-def resolve_cli_mode(args: argparse.Namespace) -> str:
-    """Return the active CLI mode ('list', 'show', 'prune', 'resume', or 'review') before filesystem access."""
-    selected: list[tuple[str, str, Any]] = []
-    for flag, attr, mode_name in CLI_MODE_FLAGS:
-        val = getattr(args, attr, None)
+def resolve_cli_mode(args: argparse.Namespace) -> CliModeSelection:
+    """Resolve the active CLI mode and optional target before filesystem access."""
+    selected: list[tuple[_CliModeSpec, Any]] = []
+    for spec in CLI_MODE_FLAGS:
+        val = getattr(args, spec.attr, None)
         active = val if isinstance(val, bool) else val is not None
         if active:
-            selected.append((flag, mode_name, val))
+            selected.append((spec, val))
 
     if len(selected) > 1:
-        flags_str = ", ".join(flag for flag, _, _ in selected)
-        allowed = ", ".join(flag for flag, _, _ in CLI_MODE_FLAGS)
+        flags_str = ", ".join(spec.flag for spec, _ in selected)
+        allowed = ", ".join(spec.flag for spec in CLI_MODE_FLAGS)
         raise ReviewError(
             f"Conflicting CLI mode flags: {flags_str}. Specify at most one of {allowed} (or omit all for a fresh review)."
         )
 
     if len(selected) == 1:
-        flag, mode_name, val = selected[0]
-        if isinstance(val, str) and not val.strip():
-            raise ReviewError(f"{flag} requires a non-empty value.")
-        return mode_name
+        spec, val = selected[0]
+        if isinstance(val, str):
+            if not val.strip():
+                raise ReviewError(f"{spec.flag} requires a non-empty value.")
+            return CliModeSelection(spec.mode, val)
+        return CliModeSelection(spec.mode)
 
-    return "review"
+    return CliModeSelection("review")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
-    cli_mode = resolve_cli_mode(args)
+    cli = resolve_cli_mode(args)
 
     if args.timeout <= 0:
         raise ReviewError("--timeout must be greater than 0.")
@@ -1764,7 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
     resolved_cwd, resolved_cache, _ = resolve_and_validate_paths(args.cwd, args.cache_dir)
     runs_dir, locks_dir = init_cache_tree(resolved_cache)
 
-    if cli_mode == "list":
+    if cli.mode == "list":
         entries = read_index_entries(resolved_cache)
         shown = list(reversed(entries))[: max(0, args.limit)]
         if args.json:
@@ -1777,9 +1792,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{item['run_id']}  {item['created_at']}  mode={item['mode']}  cwd={item['cwd']}  [{revs}]")
         return 0
 
-    if cli_mode == "show":
-        assert args.show is not None
-        target_dir = resolve_run_ref(resolved_cache, args.show)
+    if cli.mode == "show":
+        if cli.target is None:
+            raise ReviewError("--show requires a non-empty value.")
+        target_dir = resolve_run_ref(resolved_cache, cli.target)
         meta = load_run_meta(target_dir)
         if args.json:
             out = dict(meta)
@@ -1793,7 +1809,7 @@ def main(argv: list[str] | None = None) -> int:
             print(format_markdown_report(meta, target_dir), end="")
         return 0
 
-    if cli_mode == "prune":
+    if cli.mode == "prune":
         result = prune_archive(resolved_cache, args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1805,13 +1821,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     host = detect_host(args.host, os.environ)
-    is_resume = cli_mode == "resume"
+    is_resume = cli.mode == "resume"
     parent_meta: dict[str, Any] | None = None
     parent_run_id: str | None = None
 
     if is_resume:
-        assert args.resume is not None
-        parent_dir = resolve_run_ref(resolved_cache, args.resume)
+        if cli.target is None:
+            raise ReviewError("--resume requires a non-empty value.")
+        parent_dir = resolve_run_ref(resolved_cache, cli.target)
         parent_meta = load_run_meta(parent_dir)
         parent_run_id = parent_meta["run_id"]
         if str(resolved_cwd) != parent_meta["cwd"]:

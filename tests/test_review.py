@@ -1063,6 +1063,21 @@ time.sleep(5)
 
 
 class CliModeExclusivityTests(unittest.TestCase):
+    def _assert_main_fails_without_fs(
+        self, root: Path, prefix: str, argv_cases: list[list[str]], expected_err: str
+    ) -> None:
+        for idx, argv in enumerate(argv_cases):
+            cwd = root / f"{prefix}_cwd_{idx}"
+            cache = root / f"{prefix}_cache_{idx}"
+            self.assertFalse(cwd.exists())
+            self.assertFalse(cache.exists())
+            with self.subTest(argv=argv):
+                with self.assertRaises(review.ReviewError) as ctx:
+                    review.main([*argv, "--cwd", str(cwd), "--cache-dir", str(cache)])
+                self.assertIn(expected_err, str(ctx.exception))
+                self.assertFalse(cwd.exists(), f"{argv} created cwd")
+                self.assertFalse(cache.exists(), f"{argv} created cache_dir")
+
     def test_conflicting_cli_modes_fail_before_filesystem_access(self) -> None:
         mode_args: tuple[list[str], ...] = (
             ["--list"],
@@ -1075,17 +1090,7 @@ class CliModeExclusivityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for idx, combo in enumerate(combos):
-                cwd = root / f"missing_cwd_{idx}"
-                cache = root / f"missing_cache_{idx}"
-                self.assertFalse(cwd.exists())
-                self.assertFalse(cache.exists())
-                with self.subTest(combo=combo):
-                    with self.assertRaises(review.ReviewError) as ctx:
-                        review.main([*combo, "--cwd", str(cwd), "--cache-dir", str(cache)])
-                    self.assertIn("Conflicting", str(ctx.exception))
-                    self.assertFalse(cwd.exists(), f"{combo} created cwd")
-                    self.assertFalse(cache.exists(), f"{combo} created cache_dir")
+            self._assert_main_fails_without_fs(root, "missing", combos, "Conflicting")
 
             sub_cwd = root / "sub_missing_cwd"
             sub_cache = root / "sub_missing_cache"
@@ -1112,27 +1117,18 @@ class CliModeExclusivityTests(unittest.TestCase):
     def test_empty_show_and_resume_values_conflict_or_fail_before_filesystem_access(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for idx, argv in enumerate((["--list", "--show", ""], ["--prune", "--resume", ""])):
-                cwd = root / f"conflict_empty_cwd_{idx}"
-                cache = root / f"conflict_empty_cache_{idx}"
-                with self.subTest(argv=argv):
-                    with self.assertRaises(review.ReviewError) as ctx:
-                        review.main([*argv, "--cwd", str(cwd), "--cache-dir", str(cache)])
-                    self.assertIn("Conflicting", str(ctx.exception))
-                    self.assertFalse(cwd.exists())
-                    self.assertFalse(cache.exists())
-
-            for idx, argv in enumerate(
-                (["--show", ""], ["--show", "   "], ["--resume", ""], ["--resume", "   "])
-            ):
-                cwd = root / f"standalone_empty_cwd_{idx}"
-                cache = root / f"standalone_empty_cache_{idx}"
-                with self.subTest(argv=argv):
-                    with self.assertRaises(review.ReviewError) as ctx:
-                        review.main([*argv, "--cwd", str(cwd), "--cache-dir", str(cache)])
-                    self.assertIn("requires a non-empty value", str(ctx.exception))
-                    self.assertFalse(cwd.exists())
-                    self.assertFalse(cache.exists())
+            self._assert_main_fails_without_fs(
+                root,
+                "conflict_empty",
+                [["--list", "--show", ""], ["--prune", "--resume", ""]],
+                "Conflicting",
+            )
+            self._assert_main_fails_without_fs(
+                root,
+                "standalone_empty",
+                [["--show", ""], ["--show", "   "], ["--resume", ""], ["--resume", "   "]],
+                "requires a non-empty value",
+            )
 
 
 class InstallerModeAndPermissionTests(unittest.TestCase):
