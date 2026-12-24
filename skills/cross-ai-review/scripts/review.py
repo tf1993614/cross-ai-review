@@ -1081,9 +1081,12 @@ def run_single_reviewer(
             error=err_msg,
         )
 
-    if _is_cancelled():
+    def _cancelled_outcome(exit_code: int, *, duration_sec: float) -> "ReviewerOutcome":
         reason = "Interrupted by parent signal" if _INTERRUPTED.is_set() else "Cancelled by caller"
-        return _failure_outcome(reason, -2, duration_sec=0.0)
+        return _failure_outcome(reason, exit_code, duration_sec=duration_sec)
+
+    if _is_cancelled():
+        return _cancelled_outcome(-2, duration_sec=0.0)
 
     cmd = adapter.build_command(
         bin_path=bin_path,
@@ -1183,8 +1186,7 @@ def run_single_reviewer(
         return _failure_outcome(f"{reviewer} timed out after {timeout}s", rc, duration_sec=duration)
 
     if _is_cancelled():
-        reason = "Interrupted by parent signal" if _INTERRUPTED.is_set() else "Cancelled by caller"
-        return _failure_outcome(reason, rc, duration_sec=duration)
+        return _cancelled_outcome(rc, duration_sec=duration)
 
     parsed = adapter.parse_output(
         rc=rc,
@@ -3552,6 +3554,8 @@ class _PreparedReview:
     resolved_specs: Mapping[str, _ResolvedReviewerSpec]
     timeout: int
     focus: str
+    source_request: ReviewRequest
+    source_env: Mapping[str, str]
 
 
 def _parse_explicit_reviewers(raw: str) -> list[str]:
@@ -3787,6 +3791,8 @@ def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _Pre
         resolved_specs=MappingProxyType(resolved_specs),
         timeout=request.timeout,
         focus=request.focus,
+        source_request=replace(request, proposal=""),
+        source_env=env,
     )
 
 
@@ -3813,6 +3819,8 @@ def run_review(
     else:
         if not isinstance(_prepared, _PreparedReview):
             raise ReviewError("_prepared must be produced by _preflight_review().")
+        if replace(request, proposal="") != _prepared.source_request or effective_env is not _prepared.source_env:
+            raise ReviewError("_prepared does not match the supplied ReviewRequest/env.")
         prepared = _prepared
 
     if not isinstance(request.proposal, str) or not request.proposal.strip():

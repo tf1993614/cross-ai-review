@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from typing import Any
 import unittest
 from unittest import mock
@@ -80,13 +79,139 @@ def _create_mock_bin(directory: Path, name: str, script_body: str) -> Path:
     return path
 
 
-def _clean_env(bin_dir: Path, **extra: str) -> dict[str, str]:
+def _install_fake_clis(
+    bin_dir: Path,
+    *,
+    claude_fails: bool = False,
+    cmd_log: Path | None = None,
+    version_log: Path | None = None,
+    spawn_log: Path | None = None,
+) -> None:
+    def _opt_log(path: Path | None, line_expr: str) -> str:
+        if path is None:
+            return "pass"
+        return f'with open({str(path)!r}, "a", encoding="utf-8") as _fh: _fh.write({line_expr})'
+
+    codex_ver = _opt_log(version_log, '"codex\\n"')
+    claude_ver = _opt_log(version_log, '"claude\\n"')
+    agy_ver = _opt_log(version_log, '"agy\\n"')
+    codex_spawn = _opt_log(spawn_log, 'sys.argv[0] + "\\n"')
+    claude_spawn = _opt_log(spawn_log, 'sys.argv[0] + "\\n"')
+    agy_spawn = _opt_log(spawn_log, 'sys.argv[0] + "\\n"')
+    codex_cmd = _opt_log(cmd_log, 'json.dumps({"reviewer": "codex", "argv": sys.argv}) + "\\n"')
+    claude_cmd = _opt_log(cmd_log, 'json.dumps({"reviewer": "claude", "argv": sys.argv}) + "\\n"')
+    agy_cmd = _opt_log(cmd_log, 'json.dumps({"reviewer": "agy", "argv": sys.argv}) + "\\n"')
+
+    _create_mock_bin(
+        bin_dir,
+        "codex",
+        f"""
+import json, sys
+if "--version" in sys.argv:
+    {codex_ver}
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+{codex_spawn}
+_ = sys.stdin.read()
+{codex_cmd}
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
+print(json.dumps({{"type": "thread.started", "thread_id": "codex-sid-1"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "command": "cat a.py"}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    if claude_fails:
+        claude_body = f"""
+import json, sys
+if "--version" in sys.argv:
+    {claude_ver}
+    print("2.1.335")
+    sys.exit(0)
+{claude_spawn}
+_ = sys.stdin.read()
+{claude_cmd}
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": True,
+    "session_id": "cl-fail", "result": "Failed to authenticate: OAuth session expired"
+}}))
+sys.exit(1)
+"""
+    else:
+        claude_body = f"""
+import json, sys
+if "--version" in sys.argv:
+    {claude_ver}
+    print("2.1.335")
+    sys.exit(0)
+{claude_spawn}
+_ = sys.stdin.read()
+{claude_cmd}
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "claude-sid-1", "result": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+"""
+    _create_mock_bin(bin_dir, "claude", claude_body)
+    _create_mock_bin(
+        bin_dir,
+        "agy",
+        f"""
+import json, sys
+if "--version" in sys.argv:
+    {agy_ver}
+    print("1.6.3")
+    sys.exit(0)
+{agy_spawn}
+{agy_cmd}
+print(json.dumps({{
+    "status": "SUCCESS", "conversation_id": "agy-sid-1",
+    "response": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+""",
+    )
+
+
+def _clean_host_env(
+    bin_dir: Path,
+    *,
+    home_dir: Path | None = None,
+    system_path: str | None = None,
+    **extra: str,
+) -> dict[str, str]:
+    base_path = os.environ.get("PATH", "/usr/bin:/bin") if system_path is None else system_path
+    path_val = f"{bin_dir}:{base_path}" if base_path else str(bin_dir)
     env = {
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        "HOME": str(bin_dir.parent),
+        "PATH": path_val,
+        "HOME": str(home_dir if home_dir is not None else bin_dir.parent),
+        "ANTIGRAVITY_AGENT": "",
+        "ANTIGRAVITY_CONVERSATION_ID": "",
+        "CODEX_THREAD_ID": "",
+        "CODEX_SESSION_ID": "",
+        "CODEX_SANDBOX": "",
+        "CLAUDECODE": "",
+        "CLAUDE_CODE_ENTRYPOINT": "",
+        "CROSS_AI_REVIEW_HOST": "",
     }
     env.update(extra)
     return env
+
+
+def _seed_partial_parent(bin_dir: Path, cwd: Path, cache: Path) -> str:
+    """Seed a parent Review Run with codex (resumable, profile=None) and claude (failed)."""
+    _install_fake_clis(bin_dir, claude_fails=True)
+    res = review.run_review(
+        review.ReviewRequest(
+            proposal="Seed parent",
+            cwd=cwd,
+            cache_dir=cache,
+            reviewer="codex,claude",
+            host="agy",
+            profile=None,
+        ),
+        env=_clean_host_env(bin_dir),
+    )
+    return res.run_id
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -117,23 +242,8 @@ class RunReviewExecutionTests(unittest.TestCase):
             cwd.mkdir()
             cache = root / "cache"
 
-            _create_mock_bin(
-                bin_dir,
-                "codex",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0")
-    sys.exit(0)
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-tid-fresh"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "command": "cat a.py"}}}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-            )
-            env = _clean_env(bin_dir)
+            _install_fake_clis(bin_dir)
+            env = _clean_host_env(bin_dir)
             req = review.ReviewRequest(
                 proposal="Review this architecture plan.",
                 cwd=cwd,
@@ -167,7 +277,7 @@ print(json.dumps({{"type": "turn.completed"}}))
             self.assertEqual(outcome.review_valid, "valid")
             self.assertEqual(outcome.repo_verification, "observed_tool_read")
             self.assertTrue(outcome.resumable)
-            self.assertEqual(outcome.session_id, "codex-tid-fresh")
+            self.assertEqual(outcome.session_id, "codex-sid-1")
             self.assertEqual(outcome.cli_version, "codex-cli 0.179.0")
             self.assertIsNone(outcome.error)
 
@@ -184,6 +294,34 @@ print(json.dumps({{"type": "turn.completed"}}))
             self.assertIn("VERDICT", result.responses["codex"].upper())
             self.assertTrue((cache / "latest").is_symlink())
 
+    def test_auto_routing_dispatches_expected_reviewer_per_host(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cwd = root / "work"
+            cwd.mkdir()
+            cache = root / "cache"
+            _install_fake_clis(bin_dir)
+            review.ReviewArchive.record_attestation(cache, "codex", "codex-cli 0.179.0", bin_dir / "codex", {})
+            review.ReviewArchive.record_attestation(cache, "claude", "2.1.335", bin_dir / "claude", {})
+            env = _clean_host_env(bin_dir)
+
+            for host_name, expected_reviewer in (("agy", "codex"), ("codex", "claude"), ("claude", "codex")):
+                res = review.run_review(
+                    review.ReviewRequest(
+                        proposal=f"Auto route from {host_name}",
+                        cwd=cwd,
+                        cache_dir=cache,
+                        reviewer="auto",
+                        host=host_name,
+                    ),
+                    env=env,
+                )
+                self.assertEqual(res.exit_code, 0)
+                self.assertEqual([o.name for o in res.outcomes], [expected_reviewer])
+                self.assertTrue(res.outcomes[0].smoke_attested)
+
     def test_partial_and_total_failure_exit_codes_and_conditional_latest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -193,36 +331,8 @@ print(json.dumps({{"type": "turn.completed"}}))
             cwd.mkdir()
             cache = root / "cache"
 
-            _create_mock_bin(
-                bin_dir,
-                "codex",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0"); sys.exit(0)
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-partial-1"}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-            )
-            _create_mock_bin(
-                bin_dir,
-                "claude",
-                """
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-print(json.dumps({
-    "type": "result", "subtype": "success", "is_error": True,
-    "session_id": "cl-fail", "result": "Failed to authenticate: OAuth session expired"
-}))
-sys.exit(1)
-""",
-            )
-            env = _clean_env(bin_dir)
+            _install_fake_clis(bin_dir, claude_fails=True)
+            env = _clean_host_env(bin_dir)
 
             # Total failure: only claude fails -> exit 1 and latest is not set
             fail_req = review.ReviewRequest(
@@ -271,21 +381,8 @@ sys.exit(1)
             self.assertEqual(_git(repo, "commit", "-m", "init").returncode, 0)
             (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
 
-            _create_mock_bin(
-                bin_dir,
-                "codex",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0"); sys.exit(0)
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-code-1"}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-            )
-            env = _clean_env(bin_dir)
+            _install_fake_clis(bin_dir)
+            env = _clean_host_env(bin_dir)
             req = review.ReviewRequest(
                 proposal="Review code diff.",
                 cwd=repo,
@@ -315,7 +412,8 @@ print(json.dumps({{"type": "turn.completed"}}))
             cwd.mkdir()
             cache = root / "cache"
             spawned = root / "spawned.txt"
-            started_flag = root / "started.txt"
+            started_fifo = root / "started.fifo"
+            os.mkfifo(started_fifo)
 
             _create_mock_bin(
                 bin_dir,
@@ -324,12 +422,14 @@ print(json.dumps({{"type": "turn.completed"}}))
 import sys, time
 if "--version" in sys.argv:
     print("codex-cli 0.179.0"); sys.exit(0)
-open({str(spawned)!r}, "w").write("SPAWNED")
-open({str(started_flag)!r}, "w").write("READY")
+open({str(spawned)!r}, "w", encoding="utf-8").write("SPAWNED")
+with open({str(started_fifo)!r}, "w", encoding="utf-8") as fifo:
+    fifo.write("READY")
+    fifo.flush()
 time.sleep(30)
 """,
             )
-            env = _clean_env(bin_dir)
+            env = _clean_host_env(bin_dir)
 
             # 1. Pre-set cancel_event returns error without spawning child CLI
             preset_ev = threading.Event()
@@ -351,16 +451,13 @@ time.sleep(30)
             self.assertFalse(res_preset.outcomes[0].resumable)
             self.assertIn("Cancelled by caller", res_preset.outcomes[0].error or "")
 
-            # 2. Mid-flight cancel_event terminates running process cleanly
+            # 2. Mid-flight cancel_event synchronized via FIFO readiness pipe
             mid_ev = threading.Event()
 
             def _trigger_cancel() -> None:
-                deadline = time.monotonic() + 10.0
-                while time.monotonic() < deadline:
-                    if started_flag.exists():
+                with open(started_fifo, "r", encoding="utf-8") as fifo:
+                    if fifo.read() == "READY":
                         mid_ev.set()
-                        return
-                    time.sleep(0.02)
 
             canceller = threading.Thread(target=_trigger_cancel, daemon=True)
             canceller.start()
@@ -378,6 +475,13 @@ time.sleep(30)
                     cancel_event=mid_ev,
                 )
             finally:
+                if canceller.is_alive():
+                    try:
+                        fd = os.open(started_fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:
+                        pass
+                    else:
+                        os.close(fd)
                 canceller.join(timeout=5)
             self.assertTrue(mid_ev.is_set())
             self.assertEqual(res_mid.exit_code, 1)
@@ -395,39 +499,8 @@ time.sleep(30)
             cache = root / "cache"
             cmd_log = root / "cmds.jsonl"
 
-            _create_mock_bin(
-                bin_dir,
-                "codex",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0"); sys.exit(0)
-_ = sys.stdin.read()
-with open({str(cmd_log)!r}, "a") as f:
-    f.write(json.dumps({{"backend": "codex", "argv": sys.argv}}) + "\\n")
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-sid-1"}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-            )
-            _create_mock_bin(
-                bin_dir,
-                "claude",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-with open({str(cmd_log)!r}, "a") as f:
-    f.write(json.dumps({{"backend": "claude", "argv": sys.argv}}) + "\\n")
-print(json.dumps({{
-    "type": "result", "subtype": "success", "is_error": False,
-    "session_id": "claude-sid-1", "result": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
-            )
-            env = _clean_env(bin_dir)
+            _install_fake_clis(bin_dir, cmd_log=cmd_log)
+            env = _clean_host_env(bin_dir)
 
             # 1. Single-reviewer Claude with isolated=True and mode="code" -> resume inherits both
             with mock.patch("sys.stdin", _RaisingStream("stdin")), mock.patch("sys.stdout", _RaisingStream("stdout")):
@@ -465,7 +538,7 @@ print(json.dumps({{
             cl_argv = [
                 json.loads(line)["argv"]
                 for line in cmd_log.read_text(encoding="utf-8").splitlines()
-                if json.loads(line)["backend"] == "claude"
+                if json.loads(line)["reviewer"] == "claude"
             ][-1]
             self.assertIn("--restricted", cl_argv)
             self.assertIn("--resume", cl_argv)
@@ -499,30 +572,14 @@ print(json.dumps({{
             cx_argv = [
                 json.loads(line)["argv"]
                 for line in cmd_log.read_text(encoding="utf-8").splitlines()
-                if json.loads(line)["backend"] == "codex"
+                if json.loads(line)["reviewer"] == "codex"
             ][-1]
             self.assertLess(cx_argv.index("-p"), cx_argv.index("resume"))
             self.assertEqual(cx_argv[cx_argv.index("-p") + 1], "deepseek")
             self.assertIn("codex-sid-1", cx_argv)
 
             # 3. Multi-reviewer partial failure then resume with reviewer="all" skips failed reviewer
-            _create_mock_bin(
-                bin_dir,
-                "claude",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-with open({str(cmd_log)!r}, "a") as f:
-    f.write(json.dumps({{"backend": "claude", "argv": sys.argv}}) + "\\n")
-print(json.dumps({{
-    "type": "result", "subtype": "success", "is_error": True,
-    "session_id": "cl-err", "result": "Failed to authenticate: expired"
-}}))
-sys.exit(1)
-""",
-            )
+            _install_fake_clis(bin_dir, claude_fails=True, cmd_log=cmd_log)
             multi_first = review.run_review(
                 review.ReviewRequest(
                     proposal="Multi initial.",
@@ -555,61 +612,10 @@ sys.exit(1)
                 json.loads(line)
                 for line in cmd_log.read_text(encoding="utf-8").splitlines()[count_before:]
             ]
-            self.assertEqual([entry["backend"] for entry in new_invocations], ["codex"])
+            self.assertEqual([entry["reviewer"] for entry in new_invocations], ["codex"])
 
 
 class SharedPreflightPolicyTests(unittest.TestCase):
-    def _setup_fake_clis(self, bin_dir: Path, *, spawn_log: Path | None = None) -> None:
-        log_stmt = (
-            f'open({str(spawn_log)!r}, "a").write(sys.argv[0] + "\\n")'
-            if spawn_log is not None
-            else ""
-        )
-        _create_mock_bin(
-            bin_dir,
-            "codex",
-            f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0"); sys.exit(0)
-{log_stmt}
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "cx-1"}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-        )
-        _create_mock_bin(
-            bin_dir,
-            "claude",
-            f"""
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-{log_stmt}
-_ = sys.stdin.read()
-print(json.dumps({{
-    "type": "result", "subtype": "success", "is_error": False,
-    "session_id": "cl-1", "result": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
-        )
-        _create_mock_bin(
-            bin_dir,
-            "agy",
-            f"""
-import json, sys
-if "--version" in sys.argv:
-    print("1.6.3"); sys.exit(0)
-{log_stmt}
-print(json.dumps({{
-    "status": "SUCCESS", "conversation_id": "agy-1",
-    "response": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
-        )
-
     def test_host_conflict_self_review_and_routing_policy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -618,9 +624,9 @@ print(json.dumps({{
             cwd = root / "work"
             cwd.mkdir()
             cache = root / "cache"
-            self._setup_fake_clis(bin_dir)
+            _install_fake_clis(bin_dir)
 
-            conflict_env = _clean_env(bin_dir, ANTIGRAVITY_AGENT="1", CODEX_THREAD_ID="t1")
+            conflict_env = _clean_host_env(bin_dir, ANTIGRAVITY_AGENT="1", CODEX_THREAD_ID="t1")
             with self.assertRaises(review.ReviewError) as ctx_conflict:
                 review.run_review(
                     review.ReviewRequest(proposal="", cwd=cwd, cache_dir=cache, reviewer="claude"),
@@ -643,7 +649,7 @@ print(json.dumps({{
             self.assertEqual(res_override.exit_code, 0)
             self.assertEqual(res_override.host, "agy")
 
-            clean_env = _clean_env(bin_dir)
+            clean_env = _clean_host_env(bin_dir)
             bad_cases: list[tuple[Any, str]] = [
                 (
                     review.ReviewRequest(proposal="p", cwd=cwd, cache_dir=cache, reviewer="all", host="agy"),
@@ -712,8 +718,8 @@ print(json.dumps({{
             cwd = root / "work"
             cwd.mkdir()
             cache = root / "cache"
-            self._setup_fake_clis(bin_dir)
-            env = _clean_env(bin_dir)
+            _install_fake_clis(bin_dir)
+            env = _clean_host_env(bin_dir)
 
             # Invalid --model mappings
             for bad_reviewers, bad_model, expected_sub in (
@@ -844,41 +850,12 @@ print(json.dumps({{
             cwd.mkdir()
             other_cwd.mkdir()
             cache = root / "cache"
-            self._setup_fake_clis(bin_dir)
-            env = _clean_env(bin_dir)
-
-            # Seed parent run with codex (resumable, profile="deepseek") + claude (failed)
-            _create_mock_bin(
-                bin_dir,
-                "claude",
-                """
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-print(json.dumps({
-    "type": "result", "subtype": "success", "is_error": True,
-    "session_id": "cl-bad", "result": "Failed to authenticate: expired"
-}))
-sys.exit(1)
-""",
-            )
-            parent_res = review.run_review(
-                review.ReviewRequest(
-                    proposal="Seed parent",
-                    cwd=cwd,
-                    cache_dir=cache,
-                    reviewer="codex,claude",
-                    host="agy",
-                    profile=None,
-                ),
-                env=env,
-            )
-            parent_id = parent_res.run_id
+            parent_id = _seed_partial_parent(bin_dir, cwd, cache)
+            env = _clean_host_env(bin_dir)
 
             resume_errors: list[tuple[Any, str]] = [
                 (
-                    review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, host="agy", resume="codex:cx-1"),
+                    review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, host="agy", resume="codex:codex-sid-1"),
                     "disabled",
                 ),
                 (
@@ -924,8 +901,8 @@ sys.exit(1)
             repo.mkdir()
             cache = root / "cache"
             spawn_log = root / "spawn.log"
-            self._setup_fake_clis(bin_dir, spawn_log=spawn_log)
-            env = _clean_env(bin_dir)
+            _install_fake_clis(bin_dir, spawn_log=spawn_log)
+            env = _clean_host_env(bin_dir)
 
             self.assertEqual(_git(repo, "init").returncode, 0)
             (repo / "small.txt").write_text("hi\n", encoding="utf-8")
@@ -962,14 +939,12 @@ sys.exit(1)
             self.assertEqual(list((cache / "runs").iterdir()), [])
 
             # 3. Prompt-dependent Agy 102400B byte cap triggers AFTER Git diff assembly, BEFORE runs/ or spawn
-            # Create a tracked modification whose diff pushes assembled prompt over AGY_MAX_PROMPT_BYTES
             big_lines = "\n".join(f"line-{i:05d}-" + ("x" * 60) for i in range(900)) + "\n"
             (repo / "big.txt").write_text("base\n", encoding="utf-8")
             self.assertEqual(_git(repo, "add", "big.txt").returncode, 0)
             self.assertEqual(_git(repo, "commit", "-m", "add big").returncode, 0)
             (repo / "big.txt").write_text(big_lines, encoding="utf-8")
 
-            # Use a proposal slightly under AGY_MAX_PROMPT_BYTES so Git diff pushes it over the cap
             medium_proposal = "p" * (review.AGY_MAX_PROMPT_BYTES - 5000)
             with self.assertRaises(review.ReviewError) as cap_ctx:
                 review.run_review(
@@ -989,52 +964,6 @@ sys.exit(1)
 
 
 class CliPreflightBeforeInputAndDelegationTests(unittest.TestCase):
-    def _create_versioned_clis(self, bin_dir: Path, *, version_log: Path) -> None:
-        _create_mock_bin(
-            bin_dir,
-            "codex",
-            f"""
-import json, sys
-if "--version" in sys.argv:
-    open({str(version_log)!r}, "a").write("codex\\n")
-    print("codex-cli 0.179.0"); sys.exit(0)
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "cli-codex-1"}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-        )
-        _create_mock_bin(
-            bin_dir,
-            "claude",
-            f"""
-import json, sys
-if "--version" in sys.argv:
-    open({str(version_log)!r}, "a").write("claude\\n")
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-print(json.dumps({{
-    "type": "result", "subtype": "success", "is_error": False,
-    "session_id": "cli-claude-1", "result": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
-        )
-        _create_mock_bin(
-            bin_dir,
-            "agy",
-            f"""
-import json, sys
-if "--version" in sys.argv:
-    open({str(version_log)!r}, "a").write("agy\\n")
-    print("1.6.3"); sys.exit(0)
-print(json.dumps({{
-    "status": "SUCCESS", "conversation_id": "cli-agy-1",
-    "response": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
-        )
-
     def test_preflight_failures_reject_before_reading_stdin_or_input_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1053,49 +982,9 @@ print(json.dumps({{
             other_cwd.mkdir()
             cache = root / "cache"
             missing_input = root / "does_not_exist.md"
-            version_log = root / "versions.log"
-            self._create_versioned_clis(bin_dir, version_log=version_log)
 
-            # Seed one parent run with codex (resumable, profile="deepseek") + claude (failed)
-            _create_mock_bin(
-                bin_dir,
-                "claude",
-                """
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-print(json.dumps({
-    "type": "result", "subtype": "success", "is_error": True,
-    "session_id": "cl-fail", "result": "Failed to authenticate: expired"
-}))
-sys.exit(1)
-""",
-            )
-            seed_res = review.run_review(
-                review.ReviewRequest(
-                    proposal="Seed parent",
-                    cwd=cwd,
-                    cache_dir=cache,
-                    reviewer="codex,claude",
-                    host="agy",
-                ),
-                env=_clean_env(bin_dir),
-            )
-            parent_id = seed_res.run_id
-
-            base_env = {
-                "PATH": f"{bin_dir}:/usr/bin:/bin",
-                "HOME": str(fake_home),
-                "ANTIGRAVITY_AGENT": "",
-                "ANTIGRAVITY_CONVERSATION_ID": "",
-                "CODEX_THREAD_ID": "",
-                "CODEX_SESSION_ID": "",
-                "CODEX_SANDBOX": "",
-                "CLAUDECODE": "",
-                "CLAUDE_CODE_ENTRYPOINT": "",
-                "CROSS_AI_REVIEW_HOST": "",
-            }
+            parent_id = _seed_partial_parent(bin_dir, cwd, cache)
+            base_env = _clean_host_env(bin_dir, home_dir=fake_home, system_path="/usr/bin:/bin")
 
             cases: list[tuple[list[str], dict[str, str], str]] = [
                 # Host conflict
@@ -1169,7 +1058,7 @@ sys.exit(1)
                     {},
                     "--isolated is only applicable",
                 ),
-                # --effort choices & Agy effort-requires-model (critical: checked BEFORE reading input!)
+                # --effort choices & Agy effort-requires-model (checked BEFORE reading input)
                 (
                     ["--host", "agy", "--reviewer", "claude", "--effort", "ultra", "--cwd", str(cwd), "--cache-dir", str(cache)],
                     {},
@@ -1252,24 +1141,11 @@ sys.exit(1)
             cwd.mkdir()
             cache = root / "cache"
             spawned = root / "spawned.txt"
-            _create_mock_bin(
-                bin_dir,
-                "agy",
-                f"""
-import sys
-if "--version" in sys.argv:
-    print("1.6.3"); sys.exit(0)
-open({str(spawned)!r}, "w").write("SPAWNED")
-""",
-            )
+            _install_fake_clis(bin_dir, spawn_log=spawned)
             oversized_file = root / "oversized.md"
             oversized_file.write_text("a" * review.AGY_MAX_PROMPT_BYTES, encoding="utf-8")
 
-            with mock.patch.dict(
-                os.environ,
-                {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(root)},
-                clear=False,
-            ):
+            with mock.patch.dict(os.environ, _clean_host_env(bin_dir, home_dir=root), clear=False):
                 with self.assertRaises(review.ReviewError) as ctx_file:
                     review.main(
                         [
@@ -1316,20 +1192,9 @@ open({str(spawned)!r}, "w").write("SPAWNED")
             cwd.mkdir()
             cache = root / "cache"
             version_log = root / "versions.log"
-            self._create_versioned_clis(bin_dir, version_log=version_log)
+            _install_fake_clis(bin_dir, version_log=version_log)
 
-            test_env = {
-                "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                "HOME": str(root),
-                "ANTIGRAVITY_AGENT": "1",
-                "CODEX_THREAD_ID": "",
-                "CODEX_SESSION_ID": "",
-                "CODEX_SANDBOX": "",
-                "CLAUDECODE": "",
-                "CLAUDE_CODE_ENTRYPOINT": "",
-                "CROSS_AI_REVIEW_HOST": "",
-            }
-
+            test_env = _clean_host_env(bin_dir, home_dir=root, ANTIGRAVITY_AGENT="1")
             with mock.patch.dict(os.environ, test_env, clear=False):
                 # 1. Fresh JSON review delegates to run_review and runs --version strictly ONCE
                 stdout_json = io.StringIO()
@@ -1387,21 +1252,7 @@ open({str(spawned)!r}, "w").write("SPAWNED")
                 self.assertIn(f"**Parent Run**: `{first_run_id}`", stdout_md.getvalue())
 
                 # 3. Partial failure -> exit code 2, total failure -> exit code 1
-                _create_mock_bin(
-                    bin_dir,
-                    "claude",
-                    """
-import json, sys
-if "--version" in sys.argv:
-    print("2.1.335"); sys.exit(0)
-_ = sys.stdin.read()
-print(json.dumps({
-    "type": "result", "subtype": "success", "is_error": True,
-    "session_id": "cl-err", "result": "Failed to authenticate: expired"
-}))
-sys.exit(1)
-""",
-                )
+                _install_fake_clis(bin_dir, claude_fails=True)
                 with mock.patch("sys.stdin", io.StringIO("Partial")), mock.patch("sys.stdout", io.StringIO()):
                     rc_partial = review.main(
                         ["--host", "agy", "--reviewer", "codex,claude", "--cwd", str(cwd), "--cache-dir", str(cache)]
