@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import inspect
 import io
@@ -18,7 +20,7 @@ import tempfile
 import textwrap
 import threading
 import time
-from typing import Any, Callable
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -135,6 +137,21 @@ def _kill_pid_quiet(pid: int) -> None:
         pass
 
 
+def _kill_pids_quiet(pids: Iterable[int]) -> None:
+    for pid in pids:
+        _kill_pid_quiet(pid)
+
+
+@contextmanager
+def _open_fifo_rw(path: Path) -> Iterator[int]:
+    """Open a FIFO read-write non-blocking and guarantee closing it on exit."""
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 class PerInvocationLifecycleTests(unittest.TestCase):
     def test_module_has_no_global_cancellation_or_pgid_state(self) -> None:
         for legacy_attr in ("_INTERRUPTED", "_ACTIVE_PGIDS", "_ACTIVE_PGIDS_LOCK", "_signal_handler"):
@@ -192,42 +209,44 @@ sys.exit(143)
 """,
             )
 
-            started_fd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
-            term_fd = os.open(term_fifo, os.O_RDWR | os.O_NONBLOCK)
-            release_fd = os.open(release_fifo, os.O_RDWR | os.O_NONBLOCK)
-
             prev_sigint = signal.getsignal(signal.SIGINT)
             prev_sigterm = signal.getsignal(signal.SIGTERM)
             observed_sigint: Any = None
             observed_sigterm: Any = None
             thread_errors: list[BaseException] = []
             child_pid_holder: list[int] = []
-
-            def _signal_driver() -> None:
-                nonlocal observed_sigint, observed_sigterm
-                try:
-                    pid_line = _wait_fifo_line(started_fd, timeout=5.0)
-                    child_pid_holder.append(int(pid_line))
-                    observed_sigint = signal.getsignal(signal.SIGINT)
-                    observed_sigterm = signal.getsignal(signal.SIGTERM)
-                    os.kill(os.getpid(), signal.SIGINT)
-                    term_line = _wait_fifo_line(term_fd, timeout=5.0)
-                    self.assertEqual(term_line, "TERM")
-                    # Deliver repeated signals while main() is still inside install_signal_handlers()
-                    os.kill(os.getpid(), signal.SIGINT)
-                    os.kill(os.getpid(), signal.SIGTERM)
-                    os.write(release_fd, b"GO\n")
-                except BaseException as exc:  # pragma: no cover - surfaced in assertion below
-                    thread_errors.append(exc)
-                    try:
-                        os.write(release_fd, b"GO\n")
-                    except OSError:
-                        pass
-
-            driver = threading.Thread(target=_signal_driver, daemon=True)
-            driver.start()
             stdout_buf = io.StringIO()
-            try:
+
+            with ExitStack() as stack:
+                started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
+                term_fd = stack.enter_context(_open_fifo_rw(term_fifo))
+                release_fd = stack.enter_context(_open_fifo_rw(release_fifo))
+                stack.callback(_kill_pids_quiet, child_pid_holder)
+
+                def _signal_driver() -> None:
+                    nonlocal observed_sigint, observed_sigterm
+                    try:
+                        pid_line = _wait_fifo_line(started_fd, timeout=5.0)
+                        child_pid_holder.append(int(pid_line))
+                        observed_sigint = signal.getsignal(signal.SIGINT)
+                        observed_sigterm = signal.getsignal(signal.SIGTERM)
+                        os.kill(os.getpid(), signal.SIGINT)
+                        term_line = _wait_fifo_line(term_fd, timeout=5.0)
+                        self.assertEqual(term_line, "TERM")
+                        # Deliver repeated signals while main() is still inside install_signal_handlers()
+                        os.kill(os.getpid(), signal.SIGINT)
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        os.write(release_fd, b"GO\n")
+                    except BaseException as exc:  # pragma: no cover - surfaced in assertion below
+                        thread_errors.append(exc)
+                        try:
+                            os.write(release_fd, b"GO\n")
+                        except OSError:
+                            pass
+
+                driver = threading.Thread(target=_signal_driver, daemon=True)
+                driver.start()
+                stack.callback(driver.join, 5.0)
                 env = _clean_host_env(bin_dir, home_dir=root)
                 with (
                     mock.patch.dict(os.environ, env, clear=True),
@@ -248,12 +267,6 @@ sys.exit(143)
                             "--json",
                         ]
                     )
-            finally:
-                driver.join(timeout=5.0)
-                for pid in child_pid_holder:
-                    _kill_pid_quiet(pid)
-                for fd in (started_fd, term_fd, release_fd):
-                    os.close(fd)
 
             self.assertEqual(thread_errors, [])
             self.assertEqual(rc_first, 1)
@@ -394,24 +407,27 @@ print(json.dumps({{
             env = _clean_host_env(bin_dir, home_dir=root)
 
             # 1. Cancel invocation 1 mid-flight, then immediately succeed in invocation 2
-            started_fd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
             cancel_ev = threading.Event()
             pids: list[int] = []
             thread_errors: list[BaseException] = []
 
-            def _canceller() -> None:
-                try:
-                    line = _wait_fifo_line(started_fd, timeout=5.0)
-                    for p in line.split(","):
-                        pids.append(int(p))
-                except BaseException as exc:
-                    thread_errors.append(exc)
-                finally:
-                    cancel_ev.set()
+            with ExitStack() as stack:
+                started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
+                stack.callback(_kill_pids_quiet, pids)
 
-            t_cancel = threading.Thread(target=_canceller, daemon=True)
-            t_cancel.start()
-            try:
+                def _canceller() -> None:
+                    try:
+                        line = _wait_fifo_line(started_fd, timeout=5.0)
+                        for p in line.split(","):
+                            pids.append(int(p))
+                    except BaseException as exc:
+                        thread_errors.append(exc)
+                    finally:
+                        cancel_ev.set()
+
+                t_cancel = threading.Thread(target=_canceller, daemon=True)
+                t_cancel.start()
+                stack.callback(t_cancel.join, 5.0)
                 res1 = review.run_review(
                     review.ReviewRequest(
                         proposal="Invocation 1 cancelled",
@@ -424,11 +440,6 @@ print(json.dumps({{
                     env=env,
                     cancel_event=cancel_ev,
                 )
-            finally:
-                t_cancel.join(timeout=5.0)
-                for p in pids:
-                    _kill_pid_quiet(p)
-                os.close(started_fd)
 
             self.assertEqual(thread_errors, [])
 
@@ -455,54 +466,66 @@ print(json.dumps({{
 
             # 2. Two concurrent run_review invocations with separate cancel_events
             (root / "codex_healthy.flag").unlink()
-            started_fd_a = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
-            started_fd_b = os.open(started_b_fifo, os.O_RDWR | os.O_NONBLOCK)
-            release_fd_b = os.open(release_b_fifo, os.O_RDWR | os.O_NONBLOCK)
             cancel_a = threading.Event()
             cancel_b = threading.Event()
             results: dict[str, Any] = {}
             errors: list[BaseException] = []
             pids_a: list[int] = []
 
-            def _run_a() -> None:
-                try:
-                    results["a"] = review.run_review(
-                        review.ReviewRequest(
-                            proposal="Concurrent A",
-                            cwd=cwd,
-                            cache_dir=cache,
-                            reviewer="codex",
-                            host="agy",
-                            timeout=30,
-                        ),
-                        env=env,
-                        cancel_event=cancel_a,
-                    )
-                except BaseException as exc:
-                    errors.append(exc)
+            with ExitStack() as stack:
+                started_fd_a = stack.enter_context(_open_fifo_rw(started_fifo))
+                started_fd_b = stack.enter_context(_open_fifo_rw(started_b_fifo))
+                release_fd_b = stack.enter_context(_open_fifo_rw(release_b_fifo))
+                stack.callback(_kill_pids_quiet, pids_a)
 
-            def _run_b() -> None:
-                try:
-                    results["b"] = review.run_review(
-                        review.ReviewRequest(
-                            proposal="Concurrent B",
-                            cwd=cwd,
-                            cache_dir=cache,
-                            reviewer="claude",
-                            host="agy",
-                            timeout=30,
-                        ),
-                        env=env,
-                        cancel_event=cancel_b,
-                    )
-                except BaseException as exc:
-                    errors.append(exc)
+                def _release_b() -> None:
+                    try:
+                        os.write(release_fd_b, b"GO\n")
+                    except OSError:
+                        pass
 
-            th_a = threading.Thread(target=_run_a, daemon=True)
-            th_b = threading.Thread(target=_run_b, daemon=True)
-            th_a.start()
-            th_b.start()
-            try:
+                def _run_a() -> None:
+                    try:
+                        results["a"] = review.run_review(
+                            review.ReviewRequest(
+                                proposal="Concurrent A",
+                                cwd=cwd,
+                                cache_dir=cache,
+                                reviewer="codex",
+                                host="agy",
+                                timeout=30,
+                            ),
+                            env=env,
+                            cancel_event=cancel_a,
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                def _run_b() -> None:
+                    try:
+                        results["b"] = review.run_review(
+                            review.ReviewRequest(
+                                proposal="Concurrent B",
+                                cwd=cwd,
+                                cache_dir=cache,
+                                reviewer="claude",
+                                host="agy",
+                                timeout=30,
+                            ),
+                            env=env,
+                            cancel_event=cancel_b,
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                th_a = threading.Thread(target=_run_a, daemon=True)
+                th_b = threading.Thread(target=_run_b, daemon=True)
+                th_a.start()
+                th_b.start()
+                stack.callback(th_b.join, 10.0)
+                stack.callback(th_a.join, 10.0)
+                stack.callback(_release_b)
+
                 line_a = _wait_fifo_line(started_fd_a, timeout=5.0)
                 pids_a = [int(p) for p in line_a.split(",")]
                 _ = _wait_fifo_line(started_fd_b, timeout=5.0)
@@ -512,15 +535,6 @@ print(json.dumps({{
                 os.write(release_fd_b, b"GO\n")
                 th_b.join(timeout=10.0)
                 self.assertFalse(th_b.is_alive())
-            finally:
-                for p in pids_a:
-                    _kill_pid_quiet(p)
-                try:
-                    os.write(release_fd_b, b"GO\n")
-                except OSError:
-                    pass
-                for fd in (started_fd_a, started_fd_b, release_fd_b):
-                    os.close(fd)
 
             self.assertEqual(errors, [])
             self.assertEqual(results["a"].exit_code, 1)
@@ -563,51 +577,57 @@ time.sleep(60)
 """,
                 )
 
-                started_fd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
                 env = _clean_host_env(bin_dir, home_dir=root)
-                proc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(REVIEW_PY),
-                        "--host",
-                        "agy",
-                        "--reviewer",
-                        "codex",
-                        "--cwd",
-                        str(cwd),
-                        "--cache-dir",
-                        str(cache),
-                        "--input-file",
-                        str(proposal_file),
-                        "--json",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=env,
-                )
                 child_pid: int | None = None
                 grandchild_pid: int | None = None
+                subproc_pids: list[int] = []
                 stdout_text = ""
                 stderr_text = ""
-                try:
+
+                with ExitStack() as stack:
+                    started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
+                    proc = subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(REVIEW_PY),
+                            "--host",
+                            "agy",
+                            "--reviewer",
+                            "codex",
+                            "--cwd",
+                            str(cwd),
+                            "--cache-dir",
+                            str(cache),
+                            "--input-file",
+                            str(proposal_file),
+                            "--json",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=env,
+                    )
+
+                    def _cleanup_subproc(
+                        p_obj: subprocess.Popen[Any] = proc,
+                        pids: list[int] = subproc_pids,
+                    ) -> None:
+                        if p_obj.poll() is None:
+                            p_obj.kill()
+                            p_obj.wait(timeout=5)
+                        _kill_pids_quiet(pids)
+
+                    stack.callback(_cleanup_subproc)
                     ready_raw = _wait_fifo_line(started_fd, timeout=5.0, proc=proc)
                     ready_data = json.loads(ready_raw)
                     child_pid = int(ready_data["child_pid"])
                     grandchild_pid = int(ready_data["grandchild_pid"])
+                    subproc_pids.extend([child_pid, grandchild_pid])
 
                     proc.send_signal(sig)
                     stdout_bytes, stderr_bytes = proc.communicate(timeout=10)
                     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
                     stderr_text = stderr_bytes.decode("utf-8", errors="replace")
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(timeout=5)
-                    for p in (child_pid, grandchild_pid):
-                        if p is not None:
-                            _kill_pid_quiet(p)
-                    os.close(started_fd)
 
                 self.assertEqual(proc.returncode, 1, f"{sig_name} stderr: {stderr_text}")
                 assert child_pid is not None and grandchild_pid is not None
@@ -661,25 +681,28 @@ time.sleep(60)
 """,
             )
 
-            started_fd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
             cancel_ev = threading.Event()
             pids: dict[str, int] = {}
             thread_errors: list[BaseException] = []
 
-            def _canceller() -> None:
-                try:
-                    raw = _wait_fifo_line(started_fd, timeout=5.0)
-                    parsed = json.loads(raw)
-                    pids["child"] = int(parsed["child_pid"])
-                    pids["grandchild"] = int(parsed["grandchild_pid"])
-                except BaseException as exc:
-                    thread_errors.append(exc)
-                finally:
-                    cancel_ev.set()
+            with ExitStack() as stack:
+                started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
+                stack.callback(_kill_pids_quiet, pids.values())
 
-            th = threading.Thread(target=_canceller, daemon=True)
-            th.start()
-            try:
+                def _canceller() -> None:
+                    try:
+                        raw = _wait_fifo_line(started_fd, timeout=5.0)
+                        parsed = json.loads(raw)
+                        pids["child"] = int(parsed["child_pid"])
+                        pids["grandchild"] = int(parsed["grandchild_pid"])
+                    except BaseException as exc:
+                        thread_errors.append(exc)
+                    finally:
+                        cancel_ev.set()
+
+                th = threading.Thread(target=_canceller, daemon=True)
+                th.start()
+                stack.callback(th.join, 5.0)
                 res = review.run_review(
                     review.ReviewRequest(
                         proposal="Escalate SIGTERM to SIGKILL",
@@ -692,11 +715,6 @@ time.sleep(60)
                     env=_clean_host_env(bin_dir, home_dir=root),
                     cancel_event=cancel_ev,
                 )
-            finally:
-                th.join(timeout=5.0)
-                for p in pids.values():
-                    _kill_pid_quiet(p)
-                os.close(started_fd)
 
             self.assertEqual(thread_errors, [])
 
@@ -736,7 +754,6 @@ time.sleep(60)
 """,
             )
 
-            started_fd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
             cancel_ev = threading.Event()
             child_pid_holder: list[int] = []
             spawned_procs: list[subprocess.Popen[Any]] = []
@@ -753,18 +770,33 @@ time.sleep(60)
 
             thread_errors: list[BaseException] = []
 
-            def _canceller() -> None:
-                try:
-                    pid_line = _wait_fifo_line(started_fd, timeout=5.0)
-                    child_pid_holder.append(int(pid_line))
-                except BaseException as exc:
-                    thread_errors.append(exc)
-                finally:
-                    cancel_ev.set()
+            with ExitStack() as stack:
+                started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
 
-            th = threading.Thread(target=_canceller, daemon=True)
-            th.start()
-            try:
+                def _cleanup_procs() -> None:
+                    for p_obj in spawned_procs:
+                        _kill_pid_quiet(p_obj.pid)
+                        try:
+                            orig_wait(p_obj, timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    for p in child_pid_holder:
+                        _kill_pid_quiet(p)
+
+                stack.callback(_cleanup_procs)
+
+                def _canceller() -> None:
+                    try:
+                        pid_line = _wait_fifo_line(started_fd, timeout=5.0)
+                        child_pid_holder.append(int(pid_line))
+                    except BaseException as exc:
+                        thread_errors.append(exc)
+                    finally:
+                        cancel_ev.set()
+
+                th = threading.Thread(target=_canceller, daemon=True)
+                th.start()
+                stack.callback(th.join, 5.0)
                 with mock.patch.object(subprocess.Popen, "wait", _wait_raising_timeout):
                     res = review.run_review(
                         review.ReviewRequest(
@@ -778,17 +810,6 @@ time.sleep(60)
                         env=_clean_host_env(bin_dir, home_dir=root),
                         cancel_event=cancel_ev,
                     )
-            finally:
-                th.join(timeout=5.0)
-                for p_obj in spawned_procs:
-                    _kill_pid_quiet(p_obj.pid)
-                    try:
-                        orig_wait(p_obj, timeout=2)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-                for p in child_pid_holder:
-                    _kill_pid_quiet(p)
-                os.close(started_fd)
 
             self.assertEqual(thread_errors, [])
 
@@ -1007,28 +1028,26 @@ with open({str(started_fifo)!r}, "w", encoding="utf-8") as fh:
 time.sleep(60)
 """,
             )
-            started_fd = os.open(started_fifo, os.O_RDWR | os.O_NONBLOCK)
             mid_ev = threading.Event()
             mid_pid: list[int] = []
             mid_errors: list[BaseException] = []
 
-            def _mid_canceller() -> None:
-                try:
-                    mid_pid.append(int(_wait_fifo_line(started_fd, timeout=5.0)))
-                except BaseException as exc:
-                    mid_errors.append(exc)
-                finally:
-                    mid_ev.set()
+            with ExitStack() as stack:
+                started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
+                stack.callback(_kill_pids_quiet, mid_pid)
 
-            th_mid = threading.Thread(target=_mid_canceller, daemon=True)
-            th_mid.start()
-            try:
+                def _mid_canceller() -> None:
+                    try:
+                        mid_pid.append(int(_wait_fifo_line(started_fd, timeout=5.0)))
+                    except BaseException as exc:
+                        mid_errors.append(exc)
+                    finally:
+                        mid_ev.set()
+
+                th_mid = threading.Thread(target=_mid_canceller, daemon=True)
+                th_mid.start()
+                stack.callback(th_mid.join, 5.0)
                 mid_cancel_res = review.run_review(_make_req("Mid-flight cancel"), env=env, cancel_event=mid_ev)
-            finally:
-                th_mid.join(timeout=5.0)
-                for p in mid_pid:
-                    _kill_pid_quiet(p)
-                os.close(started_fd)
 
             self.assertEqual(mid_errors, [])
             self.assertEqual(mid_cancel_res.exit_code, 1)

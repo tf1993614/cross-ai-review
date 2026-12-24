@@ -1015,38 +1015,33 @@ def _terminate_pgid(
         except (ProcessLookupError, OSError):
             return True
 
+    def _wait_pgid_gone(wait_sec: float, *, sleep_step: float) -> bool:
+        deadline = time.monotonic() + max(0.0, wait_sec)
+        while True:
+            remaining = deadline - time.monotonic()
+            reaped = _reap_bounded(min(0.05, max(0.0, remaining)))
+            if reaped and _pgid_gone():
+                return True
+            if remaining <= 0:
+                return False
+            if reaped:
+                time.sleep(min(sleep_step, max(0.0, deadline - time.monotonic())))
+
     try:
         os.killpg(pgid, signal.SIGTERM)
     except (ProcessLookupError, OSError):
         _reap_bounded(kill_wait_sec)
         return
 
-    deadline = time.monotonic() + max(0.0, grace_sec)
-    while True:
-        remaining = deadline - time.monotonic()
-        reaped = _reap_bounded(min(0.05, max(0.0, remaining)))
-        if reaped and _pgid_gone():
-            return
-        if remaining <= 0:
-            break
-        if reaped:
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    if _wait_pgid_gone(grace_sec, sleep_step=0.05):
+        return
 
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         pass
 
-    kill_deadline = time.monotonic() + max(0.0, kill_wait_sec)
-    while True:
-        remaining = kill_deadline - time.monotonic()
-        reaped = _reap_bounded(min(0.05, max(0.0, remaining)))
-        if reaped and _pgid_gone():
-            return
-        if remaining <= 0:
-            return
-        if reaped:
-            time.sleep(min(0.02, max(0.0, kill_deadline - time.monotonic())))
+    _wait_pgid_gone(kill_wait_sec, sleep_step=0.02)
 
 
 class _InvocationLifecycle:
@@ -1059,6 +1054,9 @@ class _InvocationLifecycle:
         self._pgids_lock = threading.Lock()
         self._active_pgids: set[int] = set()
 
+    def matches_cancel_event(self, cancel_event: threading.Event | None) -> bool:
+        return cancel_event is None or self._cancel_event is cancel_event
+
     def handle_signal(self, signum: int, frame: Any) -> None:
         """Async-signal-safe, lock-free POSIX signal handler."""
         if self._signal_num is None:
@@ -1070,21 +1068,18 @@ class _InvocationLifecycle:
             self._cancel_event is not None and self._cancel_event.is_set()
         )
 
-    def cancellation_reason(self) -> str:
+    def cancellation_details(self) -> tuple[int, str]:
+        """Atomically snapshot cancellation exit code and diagnostic reason."""
         if self._signal_interrupted:
-            if self._signal_num is None:
-                return "Interrupted by parent signal"
+            sig_num = self._signal_num
+            if sig_num is None:
+                return -int(signal.SIGINT), "Interrupted by parent signal"
             try:
-                sig_name = signal.Signals(self._signal_num).name
+                sig_name = signal.Signals(sig_num).name
             except ValueError:
-                sig_name = str(self._signal_num)
-            return f"Interrupted by parent signal ({sig_name})"
-        return "Cancelled by caller"
-
-    def cancellation_exit_code(self) -> int:
-        if self._signal_interrupted and self._signal_num is not None:
-            return -int(self._signal_num)
-        return -int(signal.SIGINT)
+                sig_name = str(sig_num)
+            return -int(sig_num), f"Interrupted by parent signal ({sig_name})"
+        return -int(signal.SIGINT), "Cancelled by caller"
 
     def register_pgid(self, pgid: int) -> None:
         with self._pgids_lock:
@@ -1199,42 +1194,41 @@ def _build_reviewer_outcome(
 
 
 def _execute_reviewer_process(
+    ctx: _ReviewerRunContext,
     *,
-    reviewer: str,
-    adapter: BaseAdapter,
+    uses_stdin_file: bool,
     child_env: dict[str, str],
     resolved_cwd: Path,
     active_run: "ActiveRun",
     cmd: list[str],
-    raw_name: str,
-    stderr_name: str,
-    cli_version: str,
     timeout: int,
     lifecycle: _InvocationLifecycle,
 ) -> _ProcessExecution:
     """Run one reviewer child process with isolated stdio files and pgid lifecycle cleanup."""
     if lifecycle.is_cancelled():
+        cancel_rc, cancel_reason = lifecycle.cancellation_details()
         return _ProcessExecution(
             kind="cancelled",
-            exit_code=lifecycle.cancellation_exit_code(),
+            exit_code=cancel_rc,
             duration_sec=0.0,
-            error_detail=lifecycle.cancellation_reason(),
+            error_detail=cancel_reason,
             spawned=False,
         )
 
     started = time.monotonic()
-    _stderr_log(f"starting {reviewer} ({cli_version})...")
+    _stderr_log(f"starting {ctx.reviewer} ({ctx.cli_version})...")
 
     stdin_fh: BinaryIO | None = None
     raw_fh: BinaryIO | None = None
     err_fh: BinaryIO | None = None
     proc: subprocess.Popen[Any] | None = None
     pgid: int | None = None
+    pgid_cleanup_attempted = False
 
     try:
-        raw_fh = active_run.open_binary_writer(raw_name)
-        err_fh = active_run.open_binary_writer(stderr_name)
-        if adapter.uses_stdin_file:
+        raw_fh = active_run.open_binary_writer(ctx.raw_file)
+        err_fh = active_run.open_binary_writer(ctx.stderr_file)
+        if uses_stdin_file:
             stdin_fh = active_run.open_binary_reader("payload.md")
             stdin_arg: Any = stdin_fh
         else:
@@ -1255,7 +1249,7 @@ def _execute_reviewer_process(
                 kind="spawn_error",
                 exit_code=1,
                 duration_sec=round(time.monotonic() - started, 2),
-                error_detail=f"Failed to spawn {reviewer}: {exc}",
+                error_detail=f"Failed to spawn {ctx.reviewer}: {exc}",
                 spawned=False,
             )
 
@@ -1271,12 +1265,14 @@ def _execute_reviewer_process(
         while True:
             ret = proc.poll()
             if lifecycle.is_cancelled():
+                cancel_rc, cancel_reason = lifecycle.cancellation_details()
+                pgid_cleanup_attempted = True
                 _terminate_pgid(pgid, proc=proc, grace_sec=2.0)
                 return _ProcessExecution(
                     kind="cancelled",
-                    exit_code=lifecycle.cancellation_exit_code(),
+                    exit_code=cancel_rc,
                     duration_sec=round(time.monotonic() - started, 2),
-                    error_detail=lifecycle.cancellation_reason(),
+                    error_detail=cancel_reason,
                 )
             if ret is not None:
                 return _ProcessExecution(
@@ -1286,22 +1282,23 @@ def _execute_reviewer_process(
                 )
             now = time.monotonic()
             if now >= deadline:
-                _stderr_log(f"{reviewer} timed out after {timeout}s; terminating process group {pgid}...")
+                _stderr_log(f"{ctx.reviewer} timed out after {timeout}s; terminating process group {pgid}...")
+                pgid_cleanup_attempted = True
                 _terminate_pgid(pgid, proc=proc, grace_sec=5.0)
                 return _ProcessExecution(
                     kind="timeout",
                     exit_code=124,
                     duration_sec=round(time.monotonic() - started, 2),
-                    error_detail=f"{reviewer} timed out after {timeout}s",
+                    error_detail=f"{ctx.reviewer} timed out after {timeout}s",
                 )
             if now >= next_heartbeat:
                 elapsed = int(now - started)
-                _stderr_log(f"{reviewer} still running ({elapsed}s)...")
+                _stderr_log(f"{ctx.reviewer} still running ({elapsed}s)...")
                 next_heartbeat = now + HEARTBEAT_INTERVAL_SEC
             time.sleep(min(0.1, max(0.01, deadline - now)))
     finally:
         if pgid is not None:
-            if proc is not None and proc.poll() is None:
+            if not pgid_cleanup_attempted and proc is not None and proc.poll() is None:
                 _terminate_pgid(pgid, proc=proc, grace_sec=2.0)
             lifecycle.discard_pgid(pgid)
         for fh in (stdin_fh, raw_fh, err_fh):
@@ -1369,15 +1366,12 @@ def run_single_reviewer(
     )
 
     exec_res = _execute_reviewer_process(
-        reviewer=reviewer,
-        adapter=adapter,
+        ctx,
+        uses_stdin_file=adapter.uses_stdin_file,
         child_env=child_env,
         resolved_cwd=resolved_cwd,
         active_run=active_run,
         cmd=cmd,
-        raw_name=raw_name,
-        stderr_name=stderr_name,
-        cli_version=cli_version,
         timeout=timeout,
         lifecycle=lifecycle,
     )
@@ -3997,7 +3991,7 @@ def run_review(
     else:
         if not isinstance(_lifecycle, _InvocationLifecycle):
             raise ReviewError("_lifecycle must be an _InvocationLifecycle instance.")
-        if cancel_event is not None and _lifecycle._cancel_event is not cancel_event:
+        if not _lifecycle.matches_cancel_event(cancel_event):
             raise ReviewError("_lifecycle does not match the supplied cancel_event.")
         lifecycle = _lifecycle
 
