@@ -28,7 +28,7 @@ def _snapshot_tree(root: Path) -> dict[str, Any]:
     """Capture files (sha256 + mtime_ns), dirs, and .git/index digest for zero-net-change check."""
     files: dict[str, tuple[str, int]] = {}
     dirs: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, _dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
         if rel_dir == ".git" or rel_dir.startswith(".git" + os.sep):
             continue

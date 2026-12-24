@@ -2,7 +2,7 @@
 
 ## Automated Checks
 
-Run the full check suite (shell syntax, `mypy --python-version 3.11`, `ruff --select F,B`, and timeout-guarded offline `unittest` suite) via:
+Run the full check suite (shell syntax, `mypy --python-version 3.11` and `ruff --select F,B` across `review.py`, `test_review.py`, and `smoke_test.py`, and timeout-guarded offline `unittest` suite with host Reviewer CLI sentinels on `PATH`) via:
 
 ```bash
 ./scripts/check.sh
