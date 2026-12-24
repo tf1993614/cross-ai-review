@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import importlib.util
 import io
 import itertools
@@ -15,7 +17,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from typing import Callable
 import unittest
 from unittest import mock
 
@@ -1276,6 +1280,751 @@ class InstallerModeAndPermissionTests(unittest.TestCase):
             inst_nonexec = self._run_installer_with_umask(tmp_install, env, umask_val="0022")
             self.assertEqual(inst_nonexec.returncode, 0, inst_nonexec.stderr)
             self.assertTrue(os.access(tmp_review_py, os.X_OK))
+
+
+def _create_sentinel_archive(
+    cache_dir: Path,
+    cwd: Path,
+    *,
+    with_lock: bool = False,
+) -> tuple[str, str]:
+    """Create a pre-populated archive with loose 0o755/0o644 permissions and sentinel content."""
+    run_old = "20260101-100000-111111"
+    run_new = "20260102-120000-222222"
+    runs_dir = cache_dir / "runs"
+    runs_dir.mkdir(parents=True)
+
+    for run_id, created_at, resp_text in (
+        (run_old, "2026-01-01T10:00:00+00:00", "Old review body\n"),
+        (run_new, "2026-01-02T12:00:00+00:00", VALID_FIVE_SECTION_REVIEW),
+    ):
+        run_dir = runs_dir / run_id
+        run_dir.mkdir()
+        resp_file = run_dir / "response-codex.md"
+        resp_file.write_text(resp_text, encoding="utf-8")
+        meta = {
+            "run_id": run_id,
+            "created_at": created_at,
+            "cwd": str(cwd),
+            "host": "agy",
+            "mode": "plan",
+            "focus": "",
+            "isolated": False,
+            "parent_run_id": None,
+            "git_coverage": None,
+            "reviewers": [
+                {
+                    "name": "codex",
+                    "status": "ok",
+                    "execution_ok": True,
+                    "review_valid": "valid",
+                    "repo_verification": "observed_tool_read",
+                    "resumable": True,
+                    "validity_warnings": [],
+                    "requested_model": None,
+                    "actual_model": "gpt-test",
+                    "profile": None,
+                    "effort": "medium",
+                    "isolated": None,
+                    "cli_version": "codex-cli 0.179.0",
+                    "smoke_attested": True,
+                    "session_id": f"sid-{run_id}",
+                    "duration_sec": 1.2,
+                    "exit_code": 0,
+                    "response_file": "response-codex.md",
+                    "raw_file": "raw-codex.jsonl",
+                    "stderr_file": "stderr-codex.log",
+                    "error": None,
+                }
+            ],
+        }
+        (run_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        os.chmod(resp_file, 0o644)
+        os.chmod(run_dir / "meta.json", 0o644)
+        os.chmod(run_dir, 0o755)
+
+    os.symlink(os.path.join("runs", run_new), cache_dir / "latest")
+    index_lines = [
+        json.dumps(
+            {
+                "run_id": run_old,
+                "created_at": "2026-01-01T10:00:00+00:00",
+                "cwd": str(cwd),
+                "host": "agy",
+                "mode": "plan",
+                "parent_run_id": None,
+                "reviewers": [{"name": "codex", "status": "ok", "resumable": True, "session_id": f"sid-{run_old}"}],
+            }
+        ),
+        json.dumps(
+            {
+                "run_id": run_new,
+                "created_at": "2026-01-02T12:00:00+00:00",
+                "cwd": str(cwd),
+                "host": "agy",
+                "mode": "plan",
+                "parent_run_id": None,
+                "reviewers": [{"name": "codex", "status": "ok", "resumable": True, "session_id": f"sid-{run_new}"}],
+            }
+        ),
+    ]
+    index_path = cache_dir / "index.jsonl"
+    index_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+    os.chmod(index_path, 0o644)
+
+    attest_path = cache_dir / "verified_backends.json"
+    attest_path.write_text(
+        json.dumps(
+            {
+                "codex": {
+                    "cli_version": "codex-cli 0.179.0",
+                    "binary_path": "/usr/local/bin/codex",
+                    "smoke_passed": True,
+                    "verified_at": "2026-01-02T12:00:00+00:00",
+                    "checks": {"readonly_enforced": True},
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(attest_path, 0o644)
+
+    if with_lock:
+        lock_path = cache_dir / ".lock"
+        lock_path.write_text("", encoding="utf-8")
+        os.chmod(lock_path, 0o400)
+
+    os.chmod(runs_dir, 0o755)
+    os.chmod(cache_dir, 0o755)
+    return run_old, run_new
+
+
+def _snapshot_archive_state(cache_dir: Path) -> dict[str, tuple[str, int, bytes | str]]:
+    """Capture exact entries, mode bits, and symlink/file contents without modifying permissions."""
+    state: dict[str, tuple[str, int, bytes | str]] = {}
+    for root_str, dirnames, filenames in os.walk(cache_dir, followlinks=False):
+        root_path = Path(root_str)
+        rel_root = "." if root_path == cache_dir else str(root_path.relative_to(cache_dir))
+        st_dir = os.lstat(root_path)
+        state[rel_root] = ("dir", stat.S_IMODE(st_dir.st_mode), "")
+        for name in sorted(dirnames + filenames):
+            p = root_path / name
+            rel = str(p.relative_to(cache_dir))
+            st = os.lstat(p)
+            mode = stat.S_IMODE(st.st_mode)
+            if stat.S_ISLNK(st.st_mode):
+                state[rel] = ("symlink", mode, os.readlink(p))
+            elif stat.S_ISREG(st.st_mode):
+                state[rel] = ("file", mode, p.read_bytes())
+    return state
+
+
+class ReadOnlyArchiveTests(unittest.TestCase):
+    def test_absent_and_non_dir_archive_returns_empty_or_raises_without_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            absent_cache = root / "absent" / "cache"
+            archive = review.ReviewArchive.open_readonly(absent_cache)
+
+            self.assertEqual(archive.list_runs(), [])
+            self.assertEqual(archive.load_attestations(), {})
+            with self.assertRaises(review.ReviewError):
+                archive.load_run("latest")
+            with self.assertRaises(review.ReviewError):
+                archive.load_run("20260101-000001-aaaaaa")
+            self.assertFalse(absent_cache.exists())
+            self.assertFalse(absent_cache.parent.exists())
+
+            file_cache = root / "not_a_dir"
+            file_cache.write_text("plain file\n", encoding="utf-8")
+            bad_archive = review.ReviewArchive.open_readonly(file_cache)
+            with self.assertRaises(review.ReviewError):
+                bad_archive.list_runs()
+            with self.assertRaises(review.ReviewError):
+                bad_archive.load_attestations()
+            with self.assertRaises(review.ReviewError):
+                bad_archive.load_run("latest")
+
+    def test_sentinel_archive_without_lock_is_read_without_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            work = root / "work"
+            work.mkdir()
+            run_old, run_new = _create_sentinel_archive(cache, work, with_lock=False)
+            before = _snapshot_archive_state(cache)
+
+            archive = review.ReviewArchive.open_readonly(cache)
+
+            runs_all = archive.list_runs()
+            self.assertEqual([r["run_id"] for r in runs_all], [run_new, run_old])
+            self.assertEqual([r["run_id"] for r in archive.list_runs(limit=1)], [run_new])
+            self.assertEqual(archive.list_runs(limit=0), [])
+
+            attestations = archive.load_attestations()
+            self.assertEqual(attestations["codex"]["cli_version"], "codex-cli 0.179.0")
+            self.assertTrue(attestations["codex"]["smoke_passed"])
+
+            latest_run = archive.load_run("latest")
+            self.assertEqual(latest_run.run_id, run_new)
+            self.assertEqual(latest_run.archive_dir, Path(os.path.realpath(cache)) / "runs" / run_new)
+            self.assertEqual(latest_run.meta["run_id"], run_new)
+            self.assertEqual(latest_run.responses, {"codex": VALID_FIVE_SECTION_REVIEW})
+
+            old_run = archive.load_run(run_old)
+            self.assertEqual(old_run.run_id, run_old)
+            self.assertEqual(old_run.responses, {"codex": "Old review body\n"})
+
+            self.assertFalse((cache / ".lock").exists())
+            self.assertFalse((cache / "locks").exists())
+            self.assertEqual(_snapshot_archive_state(cache), before)
+
+    def _spawn_lock_holder(self, lock_path: Path, mode: str) -> subprocess.Popen[str]:
+        flock_flag = "LOCK_EX" if mode == "EX" else "LOCK_SH"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                f"""
+import fcntl, os, sys
+fd = os.open({str(lock_path)!r}, os.O_RDONLY)
+fcntl.flock(fd, fcntl.{flock_flag} | fcntl.LOCK_NB)
+print("LOCKED", flush=True)
+sys.stdin.readline()
+fcntl.flock(fd, fcntl.LOCK_UN)
+os.close(fd)
+""",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdout is not None
+        ready = proc.stdout.readline().strip()
+        if ready != "LOCKED":
+            if proc.poll() is None:
+                proc.kill()
+            _, stderr_out = proc.communicate(timeout=5)
+            self.fail(f"Lock holder failed (ready={ready!r}): {stderr_out}")
+        return proc
+
+    def test_existing_readonly_lock_enforces_shared_lock_across_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            work = root / "work"
+            work.mkdir()
+            _, run_new = _create_sentinel_archive(cache, work, with_lock=True)
+            lock_path = cache / ".lock"
+            archive = review.ReviewArchive.open_readonly(cache)
+
+            readers: tuple[tuple[str, Callable[[], object]], ...] = (
+                ("load_run", lambda: archive.load_run("latest").run_id),
+                ("list_runs", lambda: archive.list_runs()[0]["run_id"]),
+                ("load_attestations", lambda: archive.load_attestations()["codex"]["cli_version"]),
+            )
+            for op_name, reader_fn in readers:
+                with self.subTest(op=op_name):
+                    holder = self._spawn_lock_holder(lock_path, "EX")
+                    done = threading.Event()
+                    outcome: list[tuple[str, object]] = []
+
+                    def _worker(
+                        fn: Callable[[], object] = reader_fn,
+                        ev: threading.Event = done,
+                        out: list[tuple[str, object]] = outcome,
+                    ) -> None:
+                        try:
+                            out.append(("ok", fn()))
+                        except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                            out.append(("err", exc))
+                        finally:
+                            ev.set()
+
+                    worker = threading.Thread(target=_worker, daemon=True)
+                    try:
+                        worker.start()
+                        self.assertFalse(
+                            done.wait(timeout=0.15),
+                            f"{op_name} completed while child held LOCK_EX on .lock",
+                        )
+                        assert holder.stdin is not None
+                        holder.stdin.write("RELEASE\n")
+                        holder.stdin.flush()
+                        holder.stdin.close()
+                        self.assertEqual(holder.wait(timeout=5), 0)
+                        self.assertTrue(done.wait(timeout=5), f"{op_name} did not unblock after LOCK_EX release")
+                        worker.join(timeout=5)
+                    finally:
+                        if holder.poll() is None:
+                            holder.kill()
+                            holder.wait(timeout=5)
+                        for stream in (holder.stdin, holder.stdout, holder.stderr):
+                            if stream is not None and not stream.closed:
+                                stream.close()
+
+                    self.assertEqual(len(outcome), 1)
+                    self.assertEqual(outcome[0][0], "ok", f"{op_name} raised {outcome[0][1]}")
+                    self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o400)
+
+                    # Verify LOCK_SH was released cleanly with no leaked descriptor
+                    probe_fd = os.open(lock_path, os.O_RDONLY)
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(probe_fd)
+
+            # Concurrent LOCK_SH succeeds without blocking while another process holds LOCK_SH
+            sh_holder = self._spawn_lock_holder(lock_path, "SH")
+            try:
+                self.assertEqual(archive.load_run("latest").run_id, run_new)
+                self.assertEqual(archive.list_runs()[0]["run_id"], run_new)
+                self.assertTrue(archive.load_attestations()["codex"]["smoke_passed"])
+            finally:
+                assert sh_holder.stdin is not None
+                sh_holder.stdin.write("RELEASE\n")
+                sh_holder.stdin.flush()
+                sh_holder.stdin.close()
+                self.assertEqual(sh_holder.wait(timeout=5), 0)
+                for stream in (sh_holder.stdout, sh_holder.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
+
+    def test_unexpected_lock_file_types_are_rejected_without_hanging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            work.mkdir()
+
+            outside = root / "outside.lock"
+            outside.write_text("", encoding="utf-8")
+
+            for kind in ("symlink_real", "symlink_dangling", "dir", "fifo"):
+                with self.subTest(kind=kind):
+                    cache = root / f"cache_{kind}"
+                    _create_sentinel_archive(cache, work, with_lock=False)
+                    lock_path = cache / ".lock"
+                    if kind == "symlink_real":
+                        os.symlink(outside, lock_path)
+                    elif kind == "symlink_dangling":
+                        os.symlink(root / "missing.lock", lock_path)
+                    elif kind == "dir":
+                        lock_path.mkdir()
+                    elif kind == "fifo":
+                        os.mkfifo(lock_path)
+
+                    archive = review.ReviewArchive.open_readonly(cache)
+                    for fn in (archive.list_runs, archive.load_attestations, lambda: archive.load_run("latest")):
+                        with self.assertRaises(review.ReviewError):
+                            fn()
+
+    def test_containment_rejects_symlinks_and_non_regular_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            work.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            secret = root / "secret.txt"
+            secret.write_text("SECRET\n", encoding="utf-8")
+
+            # 1. Symlink runs/
+            cache_runs_sym = root / "cache_runs_sym"
+            _, run_new = _create_sentinel_archive(cache_runs_sym, work)
+            shutil.move(str(cache_runs_sym / "runs"), str(outside / "runs"))
+            os.symlink(outside / "runs", cache_runs_sym / "runs")
+            with self.assertRaises(review.ReviewError) as ctx:
+                review.ReviewArchive.open_readonly(cache_runs_sym).load_run(run_new)
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+            # 2. Regular file at runs/
+            cache_runs_file = root / "cache_runs_file"
+            cache_runs_file.mkdir()
+            (cache_runs_file / "runs").write_text("not a dir", encoding="utf-8")
+            with self.assertRaises(review.ReviewError):
+                review.ReviewArchive.open_readonly(cache_runs_file).load_run(run_new)
+
+            # 3. Symlink runs/<run_id>
+            cache_run_sym = root / "cache_run_sym"
+            _, run_new = _create_sentinel_archive(cache_run_sym, work)
+            shutil.move(str(cache_run_sym / "runs" / run_new), str(outside / run_new))
+            os.symlink(outside / run_new, cache_run_sym / "runs" / run_new)
+            with self.assertRaises(review.ReviewError) as ctx:
+                review.ReviewArchive.open_readonly(cache_run_sym).load_run(run_new)
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+            # 4. Symlink meta.json
+            cache_meta_sym = root / "cache_meta_sym"
+            _, run_new = _create_sentinel_archive(cache_meta_sym, work)
+            shutil.move(str(cache_meta_sym / "runs" / run_new / "meta.json"), str(outside / "meta.json"))
+            os.symlink(outside / "meta.json", cache_meta_sym / "runs" / run_new / "meta.json")
+            with self.assertRaises(review.ReviewError) as ctx:
+                review.ReviewArchive.open_readonly(cache_meta_sym).load_run(run_new)
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+            # 5. Symlink index.jsonl and verified_backends.json
+            cache_top_sym = root / "cache_top_sym"
+            _create_sentinel_archive(cache_top_sym, work)
+            shutil.move(str(cache_top_sym / "index.jsonl"), str(outside / "index.jsonl"))
+            os.symlink(outside / "index.jsonl", cache_top_sym / "index.jsonl")
+            shutil.move(str(cache_top_sym / "verified_backends.json"), str(outside / "verified.json"))
+            os.symlink(outside / "verified.json", cache_top_sym / "verified_backends.json")
+            with self.assertRaises(review.ReviewError) as ctx:
+                review.ReviewArchive.open_readonly(cache_top_sym).list_runs()
+            self.assertIn("symlink", str(ctx.exception).lower())
+            with self.assertRaises(review.ReviewError) as ctx:
+                review.ReviewArchive.open_readonly(cache_top_sym).load_attestations()
+            self.assertIn("symlink", str(ctx.exception).lower())
+
+            # 6. response_file as external symlink, sibling symlink, dangling symlink, dir, or FIFO
+            for kind in ("ext_symlink", "sibling_symlink", "dangling_symlink", "dir", "fifo"):
+                with self.subTest(response_kind=kind):
+                    cache_resp = root / f"cache_resp_{kind}"
+                    _, r_id = _create_sentinel_archive(cache_resp, work)
+                    resp_path = cache_resp / "runs" / r_id / "response-codex.md"
+                    resp_path.unlink()
+                    if kind == "ext_symlink":
+                        os.symlink(secret, resp_path)
+                    elif kind == "sibling_symlink":
+                        (cache_resp / "runs" / r_id / "other.md").write_text("sibling", encoding="utf-8")
+                        os.symlink("other.md", resp_path)
+                    elif kind == "dangling_symlink":
+                        os.symlink(root / "nonexistent.md", resp_path)
+                    elif kind == "dir":
+                        resp_path.mkdir()
+                    elif kind == "fifo":
+                        os.mkfifo(resp_path)
+                    with self.assertRaises(review.ReviewError):
+                        review.ReviewArchive.open_readonly(cache_resp).load_run(r_id)
+
+    def test_latest_run_id_and_response_file_containment_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            work.mkdir()
+            outside = root / "outside"
+            outside_run = outside / "runs" / "20260109-000000-abcdef"
+            outside_run.mkdir(parents=True)
+            (outside_run / "meta.json").write_text(
+                json.dumps({"run_id": outside_run.name, "reviewers": []}),
+                encoding="utf-8",
+            )
+
+            cache = root / "cache"
+            _, run_new = _create_sentinel_archive(cache, work)
+            archive = review.ReviewArchive.open_readonly(cache)
+
+            # Invalid run_ids & raw <reviewer>:<session_id> refs
+            for bad_ref in (
+                "",
+                "   ",
+                "../foo",
+                "foo/bar",
+                "not-a-run-id",
+                "20260101-000001-AAAAAA",
+                f"{run_new}\n",
+                "codex:s1",
+                "claude:s2",
+                "agy:s3",
+            ):
+                with self.subTest(bad_ref=bad_ref):
+                    with self.assertRaises(review.ReviewError):
+                        archive.load_run(bad_ref)
+
+            # latest escaping runs/ or invalid/non-symlink/dangling
+            latest_link = cache / "latest"
+            for bad_target in (
+                f"../outside/runs/{outside_run.name}",
+                str(outside_run),
+                f"runs/../outside/runs/{outside_run.name}",
+                f"runs/{run_new}/sub",
+                f"other/{run_new}",
+                "runs/not-a-run-id",
+                "runs/20260103-000000-333333",  # dangling
+            ):
+                with self.subTest(latest_target=bad_target):
+                    if latest_link.is_symlink() or latest_link.exists():
+                        latest_link.unlink()
+                    os.symlink(bad_target, latest_link)
+                    with self.assertRaises(review.ReviewError):
+                        archive.load_run("latest")
+
+            # Non-symlink latest
+            latest_link.unlink()
+            latest_link.write_text(run_new, encoding="utf-8")
+            with self.assertRaises(review.ReviewError):
+                archive.load_run("latest")
+            latest_link.unlink()
+            os.symlink(os.path.join("runs", run_new), latest_link)
+
+            # response_file traversal / invalid values
+            meta_path = cache / "runs" / run_new / "meta.json"
+            original_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            for bad_resp in ("../secret.txt", "/etc/passwd", "sub/resp.md", "bad\x00.md", "", ".", "..", 123):
+                with self.subTest(bad_resp=bad_resp):
+                    bad_meta = json.loads(json.dumps(original_meta))
+                    bad_meta["reviewers"][0]["response_file"] = bad_resp
+                    meta_path.write_text(json.dumps(bad_meta), encoding="utf-8")
+                    with self.assertRaises(review.ReviewError):
+                        archive.load_run(run_new)
+
+            # Valid plain-basename response_file that does not exist on disk -> omitted cleanly
+            missing_ok_meta = json.loads(json.dumps(original_meta))
+            missing_ok_meta["reviewers"][0]["response_file"] = "missing-response.md"
+            meta_path.write_text(json.dumps(missing_ok_meta), encoding="utf-8")
+            loaded_missing_resp = archive.load_run(run_new)
+            self.assertEqual(loaded_missing_resp.responses, {})
+
+            # Inconsistent / corrupt meta.json
+            for bad_meta_content in (
+                "{broken json",
+                json.dumps(["not", "a", "dict"]),
+                json.dumps({**original_meta, "run_id": "20260109-000000-999999"}),
+                json.dumps({**original_meta, "reviewers": "not-a-list"}),
+                json.dumps({**original_meta, "reviewers": [123]}),
+                json.dumps({**original_meta, "reviewers": [{"status": "ok"}]}),
+            ):
+                with self.subTest(bad_meta=bad_meta_content):
+                    meta_path.write_text(bad_meta_content, encoding="utf-8")
+                    with self.assertRaises(review.ReviewError):
+                        archive.load_run(run_new)
+
+    def test_malformed_index_warns_without_failing_and_responses_survive_archive_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            work = root / "work"
+            work.mkdir()
+            run_old, run_new = _create_sentinel_archive(cache, work)
+
+            index_path = cache / "index.jsonl"
+            valid_lines = index_path.read_text(encoding="utf-8").splitlines()
+            index_path.write_text(
+                "\n".join(
+                    [
+                        valid_lines[0],
+                        "{broken json",
+                        json.dumps([1, 2, 3]),
+                        json.dumps({"cwd": str(work)}),
+                        json.dumps({"run_id": "20260101-000000-000000", "reviewers": "bad"}),
+                        json.dumps({"run_id": "20260101-000000-000000", "reviewers": ["bad"]}),
+                        valid_lines[1],
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            archive = review.ReviewArchive.open_readonly(cache)
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                entries = archive.list_runs()
+
+            self.assertEqual([e["run_id"] for e in entries], [run_new, run_old])
+            self.assertIn("skipping malformed index.jsonl", err_buf.getvalue())
+
+            # Materialized responses survive deletion of the archive directory
+            loaded = archive.load_run("latest")
+            shutil.rmtree(cache)
+            self.assertEqual(loaded.responses, {"codex": VALID_FIVE_SECTION_REVIEW})
+            self.assertEqual(loaded.meta["run_id"], run_new)
+
+
+class ReadOnlyCliAndRenderingTests(unittest.TestCase):
+    def test_json_and_markdown_rendering_consume_materialized_responses_exclusively(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            work = root / "work"
+            work.mkdir()
+            _, run_new = _create_sentinel_archive(cache, work)
+
+            archived = review.ReviewArchive.open_readonly(cache).load_run("latest")
+            # Overwrite and then delete on-disk archive after materialization
+            resp_on_disk = cache / "runs" / run_new / "response-codex.md"
+            resp_on_disk.write_text("MUTATED ON DISK\n", encoding="utf-8")
+            shutil.rmtree(cache)
+
+            json_payload = review.format_json_report(archived)
+            self.assertNotIn("archive_dir", json_payload)
+            self.assertEqual(json_payload["run_id"], run_new)
+            self.assertEqual(json_payload["responses"], {"codex": VALID_FIVE_SECTION_REVIEW})
+
+            json_with_dir = review.format_json_report(archived, include_archive_dir=True)
+            self.assertEqual(json_with_dir["archive_dir"], str(archived.archive_dir))
+            self.assertEqual(json_with_dir["responses"], {"codex": VALID_FIVE_SECTION_REVIEW})
+
+            md_report = review.format_markdown_report(archived)
+            self.assertIn(f"# Cross-AI Review Report (`{run_new}`)", md_report)
+            self.assertIn(f"- **Archive**: `{archived.archive_dir}`", md_report)
+            self.assertIn("APPROVE_WITH_COMMENTS", md_report)
+            self.assertNotIn("MUTATED ON DISK", md_report)
+
+            # Fresh review runs (JSON & Markdown) use the same materialized rendering path
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _create_mock_bin(
+                bin_dir,
+                "codex",
+                f"""
+import json, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0"); sys.exit(0)
+_ = sys.stdin.read()
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
+print(json.dumps({{"type": "thread.started", "thread_id": "t-mat-1"}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+            )
+            fresh_cache = root / "fresh_cache"
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+                json_buf = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO("Fresh JSON plan")):
+                    with mock.patch("sys.stdout", json_buf):
+                        rc_json = review.main(
+                            [
+                                "--host",
+                                "agy",
+                                "--reviewer",
+                                "codex",
+                                "--cwd",
+                                str(work),
+                                "--cache-dir",
+                                str(fresh_cache),
+                                "--json",
+                            ]
+                        )
+                self.assertEqual(rc_json, 0)
+                fresh_json = json.loads(json_buf.getvalue())
+                self.assertIn("archive_dir", fresh_json)
+                self.assertEqual(fresh_json["responses"], {"codex": VALID_FIVE_SECTION_REVIEW})
+
+                md_buf = io.StringIO()
+                with mock.patch("sys.stdin", io.StringIO("Fresh Markdown plan")):
+                    with mock.patch("sys.stdout", md_buf):
+                        rc_md = review.main(
+                            [
+                                "--host",
+                                "agy",
+                                "--reviewer",
+                                "codex",
+                                "--cwd",
+                                str(work),
+                                "--cache-dir",
+                                str(fresh_cache),
+                            ]
+                        )
+                self.assertEqual(rc_md, 0)
+                self.assertIn("## Verdict", md_buf.getvalue())
+                self.assertIn("APPROVE_WITH_COMMENTS", md_buf.getvalue())
+
+    def test_cli_list_and_show_skip_cwd_validation_and_never_mutate_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing_cwd = root / "missing_cwd"
+            absent_cache = root / "absent_cache"
+
+            # 1. Absent archive + missing --cwd: --list exits 0, --show raises ReviewError / exits 1, zero creation
+            for argv, expected_out in (
+                (["--list", "--cwd", str(missing_cwd), "--cache-dir", str(absent_cache)], "No archived reviews found.\n"),
+                (["--list", "--json", "--cwd", str(missing_cwd), "--cache-dir", str(absent_cache)], "[]\n"),
+            ):
+                out_buf = io.StringIO()
+                with mock.patch("sys.stdout", out_buf):
+                    rc = review.main(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(out_buf.getvalue(), expected_out)
+                self.assertFalse(missing_cwd.exists())
+                self.assertFalse(absent_cache.exists())
+
+            with self.assertRaises(review.ReviewError):
+                review.main(["--show", "latest", "--cwd", str(missing_cwd), "--cache-dir", str(absent_cache)])
+            self.assertFalse(missing_cwd.exists())
+            self.assertFalse(absent_cache.exists())
+
+            sub_show_absent = subprocess.run(
+                [
+                    sys.executable,
+                    str(REVIEW_PY),
+                    "--show",
+                    "latest",
+                    "--cwd",
+                    str(missing_cwd),
+                    "--cache-dir",
+                    str(absent_cache),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sub_show_absent.returncode, 1)
+            self.assertFalse(missing_cwd.exists())
+            self.assertFalse(absent_cache.exists())
+
+            # 2. Sentinel archive inside a Git repo --cwd (proving --cwd Git validation is skipped)
+            repo = root / "git_repo"
+            repo.mkdir()
+            self.assertEqual(_git(repo, "init").returncode, 0)
+            inside_cache = repo / ".review-cache"
+            run_old, run_new = _create_sentinel_archive(inside_cache, repo, with_lock=False)
+            before = _snapshot_archive_state(inside_cache)
+
+            for argv in (
+                ["--list", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)],
+                ["--list", "--json", "--cwd", str(repo), "--cache-dir", str(inside_cache)],
+                ["--show", "latest", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)],
+                ["--show", "latest", "--json", "--cwd", str(repo), "--cache-dir", str(inside_cache)],
+                ["--show", run_old, "--json", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)],
+            ):
+                out_buf = io.StringIO()
+                with mock.patch("sys.stdout", out_buf):
+                    rc = review.main(argv)
+                self.assertEqual(rc, 0)
+                if "--list" in argv and "--json" in argv:
+                    listed = json.loads(out_buf.getvalue())
+                    self.assertEqual([item["run_id"] for item in listed], [run_new, run_old])
+                elif "--list" in argv:
+                    self.assertIn(run_new, out_buf.getvalue())
+                    self.assertIn(run_old, out_buf.getvalue())
+                elif "--show" in argv and "--json" in argv:
+                    shown = json.loads(out_buf.getvalue())
+                    expected_resp = VALID_FIVE_SECTION_REVIEW if "latest" in argv else "Old review body\n"
+                    self.assertEqual(shown["responses"], {"codex": expected_resp})
+                else:
+                    self.assertIn("APPROVE_WITH_COMMENTS", out_buf.getvalue())
+
+            self.assertFalse((inside_cache / ".lock").exists())
+            self.assertFalse((inside_cache / "locks").exists())
+            self.assertEqual(_snapshot_archive_state(inside_cache), before)
+
+            # 3. Malformed and partial index.jsonl entries emit warnings without failing --list
+            index_path = inside_cache / "index.jsonl"
+            existing_lines = index_path.read_text(encoding="utf-8").splitlines()
+            index_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"run_id": run_old}),
+                        "{broken json",
+                        json.dumps({"cwd": str(repo)}),
+                        existing_lines[1],
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = review.main(["--list", "--cwd", str(missing_cwd), "--cache-dir", str(inside_cache)])
+            self.assertEqual(rc, 0)
+            self.assertIn(run_new, out_buf.getvalue())
+            self.assertIn(run_old, out_buf.getvalue())
+            self.assertIn("skipping malformed index.jsonl", err_buf.getvalue())
 
 
 if __name__ == "__main__":

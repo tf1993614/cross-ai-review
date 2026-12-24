@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -15,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -24,6 +28,7 @@ import uuid
 
 VALID_BACKENDS: tuple[str, ...] = ("codex", "claude", "agy")
 VALID_MODES: tuple[str, ...] = ("plan", "code", "general")
+RUN_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}\Z")
 AUTO_ROUTE_MAP: dict[str, str] = {
     "agy": "codex",
     "claude": "codex",
@@ -1224,7 +1229,7 @@ def run_single_reviewer(
     is_resume: bool,
     cli_version: str,
     smoke_attested: bool,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str | None]:
     """Execute one backend CLI safely with independent stdin/stdout/stderr files and pgid cleanup."""
     raw_ext = "jsonl" if reviewer == "codex" else "json"
     raw_path = run_dir / f"raw-{reviewer}.{raw_ext}"
@@ -1308,29 +1313,32 @@ def run_single_reviewer(
             time.sleep(0.2)
     except OSError as exc:
         duration = round(time.monotonic() - started, 2)
-        return {
-            "name": reviewer,
-            "status": "error",
-            "execution_ok": False,
-            "review_valid": "invalid",
-            "repo_verification": "unverified",
-            "resumable": False,
-            "validity_warnings": [f"Failed to spawn {reviewer}: {exc}"],
-            "requested_model": model,
-            "actual_model": None,
-            "profile": profile,
-            "effort": effort,
-            "isolated": isolated if reviewer == "claude" else None,
-            "cli_version": cli_version,
-            "smoke_attested": smoke_attested,
-            "session_id": None,
-            "duration_sec": duration,
-            "exit_code": 1,
-            "response_file": None,
-            "raw_file": raw_path.name,
-            "stderr_file": stderr_path.name,
-            "error": f"Failed to spawn {reviewer}: {exc}",
-        }
+        return (
+            {
+                "name": reviewer,
+                "status": "error",
+                "execution_ok": False,
+                "review_valid": "invalid",
+                "repo_verification": "unverified",
+                "resumable": False,
+                "validity_warnings": [f"Failed to spawn {reviewer}: {exc}"],
+                "requested_model": model,
+                "actual_model": None,
+                "profile": profile,
+                "effort": effort,
+                "isolated": isolated if reviewer == "claude" else None,
+                "cli_version": cli_version,
+                "smoke_attested": smoke_attested,
+                "session_id": None,
+                "duration_sec": duration,
+                "exit_code": 1,
+                "response_file": None,
+                "raw_file": raw_path.name,
+                "stderr_file": stderr_path.name,
+                "error": f"Failed to spawn {reviewer}: {exc}",
+            },
+            None,
+        )
     finally:
         if pgid is not None:
             with _ACTIVE_PGIDS_LOCK:
@@ -1346,54 +1354,60 @@ def run_single_reviewer(
     _stderr_log(f"{reviewer} finished in {duration}s (rc={rc}).")
 
     if timed_out:
-        return {
-            "name": reviewer,
-            "status": "error",
-            "execution_ok": False,
-            "review_valid": "invalid",
-            "repo_verification": "unverified",
-            "resumable": False,
-            "validity_warnings": [f"{reviewer} timed out after {timeout}s"],
-            "requested_model": model,
-            "actual_model": None,
-            "profile": profile,
-            "effort": effort,
-            "isolated": isolated if reviewer == "claude" else None,
-            "cli_version": cli_version,
-            "smoke_attested": smoke_attested,
-            "session_id": None,
-            "duration_sec": duration,
-            "exit_code": rc,
-            "response_file": None,
-            "raw_file": raw_path.name,
-            "stderr_file": stderr_path.name,
-            "error": f"{reviewer} timed out after {timeout}s",
-        }
+        return (
+            {
+                "name": reviewer,
+                "status": "error",
+                "execution_ok": False,
+                "review_valid": "invalid",
+                "repo_verification": "unverified",
+                "resumable": False,
+                "validity_warnings": [f"{reviewer} timed out after {timeout}s"],
+                "requested_model": model,
+                "actual_model": None,
+                "profile": profile,
+                "effort": effort,
+                "isolated": isolated if reviewer == "claude" else None,
+                "cli_version": cli_version,
+                "smoke_attested": smoke_attested,
+                "session_id": None,
+                "duration_sec": duration,
+                "exit_code": rc,
+                "response_file": None,
+                "raw_file": raw_path.name,
+                "stderr_file": stderr_path.name,
+                "error": f"{reviewer} timed out after {timeout}s",
+            },
+            None,
+        )
 
     if _INTERRUPTED.is_set():
-        return {
-            "name": reviewer,
-            "status": "error",
-            "execution_ok": False,
-            "review_valid": "invalid",
-            "repo_verification": "unverified",
-            "resumable": False,
-            "validity_warnings": ["Interrupted by parent signal"],
-            "requested_model": model,
-            "actual_model": None,
-            "profile": profile,
-            "effort": effort,
-            "isolated": isolated if reviewer == "claude" else None,
-            "cli_version": cli_version,
-            "smoke_attested": smoke_attested,
-            "session_id": None,
-            "duration_sec": duration,
-            "exit_code": rc,
-            "response_file": None,
-            "raw_file": raw_path.name,
-            "stderr_file": stderr_path.name,
-            "error": "Interrupted by parent signal",
-        }
+        return (
+            {
+                "name": reviewer,
+                "status": "error",
+                "execution_ok": False,
+                "review_valid": "invalid",
+                "repo_verification": "unverified",
+                "resumable": False,
+                "validity_warnings": ["Interrupted by parent signal"],
+                "requested_model": model,
+                "actual_model": None,
+                "profile": profile,
+                "effort": effort,
+                "isolated": isolated if reviewer == "claude" else None,
+                "cli_version": cli_version,
+                "smoke_attested": smoke_attested,
+                "session_id": None,
+                "duration_sec": duration,
+                "exit_code": rc,
+                "response_file": None,
+                "raw_file": raw_path.name,
+                "stderr_file": stderr_path.name,
+                "error": "Interrupted by parent signal",
+            },
+            None,
+        )
 
     parsed = adapter.parse_output(
         rc=rc,
@@ -1404,33 +1418,429 @@ def run_single_reviewer(
     verdict = evaluate_review_result(parsed, is_resume=is_resume, mode=mode)
 
     saved_resp_name: str | None = None
+    materialized_response: str | None = None
     if parsed.text.strip():
-        write_private_text(response_path, parsed.text.strip() + "\n")
+        materialized_response = parsed.text.strip() + "\n"
+        write_private_text(response_path, materialized_response)
         saved_resp_name = response_path.name
 
-    return {
-        "name": reviewer,
-        "status": verdict["status"],
-        "execution_ok": verdict["execution_ok"],
-        "review_valid": verdict["review_valid"],
-        "repo_verification": verdict["repo_verification"],
-        "resumable": verdict["resumable"],
-        "validity_warnings": verdict["validity_warnings"],
-        "requested_model": model,
-        "actual_model": parsed.actual_model,
-        "profile": profile,
-        "effort": effort,
-        "isolated": isolated if reviewer == "claude" else None,
-        "cli_version": cli_version,
-        "smoke_attested": smoke_attested,
-        "session_id": parsed.session_id,
-        "duration_sec": duration,
-        "exit_code": rc,
-        "response_file": saved_resp_name,
-        "raw_file": raw_path.name,
-        "stderr_file": stderr_path.name,
-        "error": parsed.error_detail if verdict["status"] == "error" else None,
-    }
+    return (
+        {
+            "name": reviewer,
+            "status": verdict["status"],
+            "execution_ok": verdict["execution_ok"],
+            "review_valid": verdict["review_valid"],
+            "repo_verification": verdict["repo_verification"],
+            "resumable": verdict["resumable"],
+            "validity_warnings": verdict["validity_warnings"],
+            "requested_model": model,
+            "actual_model": parsed.actual_model,
+            "profile": profile,
+            "effort": effort,
+            "isolated": isolated if reviewer == "claude" else None,
+            "cli_version": cli_version,
+            "smoke_attested": smoke_attested,
+            "session_id": parsed.session_id,
+            "duration_sec": duration,
+            "exit_code": rc,
+            "response_file": saved_resp_name,
+            "raw_file": raw_path.name,
+            "stderr_file": stderr_path.name,
+            "error": parsed.error_detail if verdict["status"] == "error" else None,
+        },
+        materialized_response,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Read-Only Review Archive & Containment
+# ---------------------------------------------------------------------------
+
+def _reject_raw_session_ref(ref: str) -> None:
+    if ":" in ref and ref.split(":", 1)[0] in VALID_BACKENDS:
+        raise ReviewError(
+            "Direct <reviewer>:<session_id> references are disabled to enforce archive cwd/profile verification. Use 'latest' or '<run_id>'."
+        )
+
+
+def _validate_run_id(run_id: str) -> str:
+    if not isinstance(run_id, str):
+        raise ReviewError(f"Invalid run_id: {run_id!r}")
+    _reject_raw_session_ref(run_id)
+    if not RUN_ID_RE.fullmatch(run_id):
+        raise ReviewError(f"Invalid run_id: {run_id!r}")
+    return run_id
+
+
+def _validate_plain_basename(name: Any, *, field_name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ReviewError(f"Invalid {field_name}: {name!r} must be a plain filename.")
+    return name
+
+
+def _is_symlink_entry(parent_fd: int, name: str) -> bool:
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode)
+
+
+def _open_dir_nofollow(
+    parent_fd: int,
+    name: str,
+    *,
+    description: str,
+    allow_missing: bool = False,
+) -> int | None:
+    _validate_plain_basename(name, field_name=description)
+    try:
+        return os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return None
+        raise ReviewError(f"Missing {description}: {name}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP or (exc.errno == errno.ENOTDIR and _is_symlink_entry(parent_fd, name)):
+            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
+        if exc.errno == errno.ENOTDIR:
+            raise ReviewError(f"Expected directory at {description}: {name}") from exc
+        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
+
+
+def _open_regular_readonly_nofollow(
+    dir_fd: int,
+    name: str,
+    *,
+    description: str,
+    allow_missing: bool = False,
+) -> int | None:
+    _validate_plain_basename(name, field_name=description)
+    try:
+        fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return None
+        raise ReviewError(f"Missing {description}: {name}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ReviewError(f"Refusing unexpected symlink at {description}: {name}") from exc
+        if exc.errno == errno.EISDIR:
+            raise ReviewError(f"Expected regular file at {description}, found directory: {name}") from exc
+        raise ReviewError(f"Failed to open {description} {name!r}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+    except Exception:
+        os.close(fd)
+        raise
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise ReviewError(f"Expected regular file at {description}: {name}")
+    return fd
+
+
+def _read_fd_text(fd: int, *, description: str, errors: str = "strict") -> str:
+    try:
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors=errors)
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        return fh.read()
+
+
+def _read_text_nofollow(
+    dir_fd: int,
+    name: str,
+    *,
+    description: str,
+    allow_missing: bool = False,
+    errors: str = "strict",
+) -> str | None:
+    fd = _open_regular_readonly_nofollow(
+        dir_fd,
+        name,
+        description=description,
+        allow_missing=allow_missing,
+    )
+    if fd is None:
+        return None
+    try:
+        return _read_fd_text(fd, description=description, errors=errors)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReviewError(f"Failed to read {description}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class ArchivedRun:
+    """Authoritative metadata and materialized responses for one Review Run."""
+
+    run_id: str
+    archive_dir: Path
+    meta: dict[str, Any]
+    responses: dict[str, str]
+
+
+class ReadOnlyArchive:
+    """Non-mutating, POSIX-contained reader for a Review Archive."""
+
+    def __init__(self, cache_dir: Path | str) -> None:
+        self._root = Path(os.path.realpath(os.path.expanduser(str(cache_dir))))
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def _open_root_fd(self) -> int | None:
+        try:
+            return os.open(
+                str(self._root),
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ReviewError(f"Invalid review archive root {self._root}: {exc}") from exc
+
+    @contextmanager
+    def _shared_archive_lock(self, root_fd: int) -> Iterator[None]:
+        lock_fd = _open_regular_readonly_nofollow(
+            root_fd,
+            ".lock",
+            description="archive .lock",
+            allow_missing=True,
+        )
+        if lock_fd is None:
+            yield
+            return
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_SH)
+            except OSError as exc:
+                raise ReviewError(f"Failed to acquire shared lock on archive .lock: {exc}") from exc
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(lock_fd)
+
+    def _resolve_latest_run_id(self, root_fd: int) -> str:
+        try:
+            st = os.lstat("latest", dir_fd=root_fd)
+        except FileNotFoundError as exc:
+            raise ReviewError("No archived 'latest' review run found.") from exc
+        except OSError as exc:
+            raise ReviewError(f"Failed to inspect archive 'latest' pointer: {exc}") from exc
+        if not stat.S_ISLNK(st.st_mode):
+            raise ReviewError("Refusing non-symlink archive 'latest' pointer.")
+        try:
+            raw_target = os.readlink("latest", dir_fd=root_fd)
+        except OSError as exc:
+            raise ReviewError(f"Failed to read archive 'latest' symlink: {exc}") from exc
+        if not raw_target or "\x00" in raw_target:
+            raise ReviewError(f"Refusing invalid 'latest' symlink target: {raw_target!r}")
+        target_path = Path(raw_target)
+        if ".." in target_path.parts:
+            raise ReviewError(f"Refusing 'latest' symlink escaping archive runs/: {raw_target!r}")
+        if os.path.isabs(raw_target):
+            if target_path.parent != self._root / "runs":
+                raise ReviewError(f"Refusing 'latest' symlink escaping archive runs/: {raw_target!r}")
+            candidate = target_path.name
+        else:
+            if len(target_path.parts) != 2 or target_path.parts[0] != "runs":
+                raise ReviewError(f"Refusing 'latest' symlink escaping archive runs/: {raw_target!r}")
+            candidate = target_path.parts[1]
+        return _validate_run_id(candidate)
+
+    def list_runs(self, limit: int | None = None) -> list[dict[str, Any]]:
+        """Return newest-first run summaries from index.jsonl, or [] if absent."""
+        root_fd = self._open_root_fd()
+        if root_fd is None:
+            return []
+        try:
+            with self._shared_archive_lock(root_fd):
+                raw = _read_text_nofollow(
+                    root_fd,
+                    "index.jsonl",
+                    description="archive index.jsonl",
+                    allow_missing=True,
+                    errors="replace",
+                )
+        finally:
+            os.close(root_fd)
+        if raw is None:
+            return []
+        entries: list[dict[str, Any]] = []
+        for idx, line in enumerate(raw.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
+                continue
+            if not isinstance(obj, dict):
+                _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
+                continue
+            run_id_val = obj.get("run_id")
+            reviewers_val = obj.get("reviewers")
+            reviewers_valid = ("reviewers" not in obj) or (
+                isinstance(reviewers_val, list) and all(isinstance(r, dict) for r in reviewers_val)
+            )
+            if not isinstance(run_id_val, str) or not run_id_val.strip() or not reviewers_valid:
+                _stderr_log(f"warning: skipping malformed index.jsonl line {idx}")
+                continue
+            entries.append(obj)
+        ordered = list(reversed(entries))
+        if limit is not None:
+            return ordered[: max(0, limit)]
+        return ordered
+
+    def load_attestations(self) -> dict[str, Any]:
+        """Return Attestation records from verified_backends.json, or {} if absent."""
+        root_fd = self._open_root_fd()
+        if root_fd is None:
+            return {}
+        try:
+            with self._shared_archive_lock(root_fd):
+                fd = _open_regular_readonly_nofollow(
+                    root_fd,
+                    "verified_backends.json",
+                    description="archive verified_backends.json",
+                    allow_missing=True,
+                )
+                if fd is None:
+                    return {}
+                try:
+                    raw = _read_fd_text(fd, description="archive verified_backends.json")
+                    data = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    _stderr_log("warning: ignoring malformed verified_backends.json")
+                    return {}
+                except OSError as exc:
+                    raise ReviewError(f"Failed to read archive verified_backends.json: {exc}") from exc
+                if not isinstance(data, dict):
+                    _stderr_log("warning: ignoring non-object verified_backends.json")
+                    return {}
+                return data
+        finally:
+            os.close(root_fd)
+
+    def load_run(self, ref: str) -> ArchivedRun:
+        """Load one archived Review Run and materialize its responses."""
+        if not isinstance(ref, str) or not ref.strip():
+            raise ReviewError("Run reference must be non-empty ('latest' or '<run_id>').")
+        _reject_raw_session_ref(ref)
+        if ref != "latest":
+            _validate_run_id(ref)
+
+        root_fd = self._open_root_fd()
+        if root_fd is None:
+            msg = "No archived 'latest' review run found." if ref == "latest" else f"Archived run not found: {ref}"
+            raise ReviewError(msg)
+        try:
+            with self._shared_archive_lock(root_fd):
+                run_id = self._resolve_latest_run_id(root_fd) if ref == "latest" else ref
+
+                runs_fd = _open_dir_nofollow(
+                    root_fd,
+                    "runs",
+                    description="archive runs directory",
+                    allow_missing=True,
+                )
+                if runs_fd is None:
+                    msg = f"'latest' points to missing run: {run_id}" if ref == "latest" else f"Archived run not found: {run_id}"
+                    raise ReviewError(msg)
+                try:
+                    run_fd = _open_dir_nofollow(
+                        runs_fd,
+                        run_id,
+                        description=f"run directory {run_id}",
+                        allow_missing=True,
+                    )
+                    if run_fd is None:
+                        msg = f"'latest' points to missing run: {run_id}" if ref == "latest" else f"Archived run not found: {run_id}"
+                        raise ReviewError(msg)
+                    try:
+                        raw_meta = _read_text_nofollow(
+                            run_fd,
+                            "meta.json",
+                            description=f"meta.json in {run_id}",
+                            allow_missing=False,
+                        )
+                        assert raw_meta is not None
+                        try:
+                            meta = json.loads(raw_meta)
+                        except json.JSONDecodeError as exc:
+                            raise ReviewError(f"Failed to parse meta.json in {run_id}: {exc}") from exc
+                        if not isinstance(meta, dict):
+                            raise ReviewError(f"Corrupted meta.json in {run_id}")
+                        if meta.get("run_id") != run_id:
+                            raise ReviewError(f"Inconsistent run_id in meta.json for {run_id}")
+                        reviewers_raw = meta.get("reviewers", [])
+                        if not isinstance(reviewers_raw, list) or not all(isinstance(r, dict) for r in reviewers_raw):
+                            raise ReviewError(f"Corrupted reviewers in meta.json for {run_id}")
+
+                        responses: dict[str, str] = {}
+                        for rev in reviewers_raw:
+                            rev_name = rev.get("name")
+                            if not isinstance(rev_name, str) or not rev_name.strip():
+                                raise ReviewError(f"Corrupted reviewer name in meta.json for {run_id}")
+                            resp_file = rev.get("response_file")
+                            if resp_file is None:
+                                continue
+                            resp_name = _validate_plain_basename(resp_file, field_name="response_file")
+                            resp_text = _read_text_nofollow(
+                                run_fd,
+                                resp_name,
+                                description=f"response_file {resp_name!r} in {run_id}",
+                                allow_missing=True,
+                            )
+                            if resp_text is not None:
+                                responses[rev_name] = resp_text
+
+                        return ArchivedRun(
+                            run_id=run_id,
+                            archive_dir=self._root / "runs" / run_id,
+                            meta=meta,
+                            responses=responses,
+                        )
+                    finally:
+                        os.close(run_fd)
+                finally:
+                    os.close(runs_fd)
+        finally:
+            os.close(root_fd)
+
+
+class ReviewArchive(ReadOnlyArchive):
+    """Capability-split Review Archive entry point."""
+
+    @classmethod
+    def open_readonly(cls, cache_dir: Path | str) -> ReadOnlyArchive:
+        """Open an archive strictly for non-mutating reads without --cwd validation."""
+        return ReadOnlyArchive(cache_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1645,7 +2055,18 @@ def read_proposal_input(input_file: str) -> str:
     return text
 
 
-def format_markdown_report(meta: dict[str, Any], run_dir: Path) -> str:
+def format_json_report(run: ArchivedRun, *, include_archive_dir: bool = False) -> dict[str, Any]:
+    """Build JSON report payload strictly from materialized ArchivedRun data."""
+    out = dict(run.meta)
+    if include_archive_dir:
+        out["archive_dir"] = str(run.archive_dir)
+    out["responses"] = dict(run.responses)
+    return out
+
+
+def format_markdown_report(run: ArchivedRun) -> str:
+    """Format Markdown report strictly from materialized ArchivedRun metadata and responses."""
+    meta = run.meta
     lines = [
         f"# Cross-AI Review Report (`{meta['run_id']}`)",
         "",
@@ -1653,10 +2074,10 @@ def format_markdown_report(meta: dict[str, Any], run_dir: Path) -> str:
     ]
     if meta.get("parent_run_id"):
         lines.append(f"- **Parent Run**: `{meta['parent_run_id']}`")
-    lines.append(f"- **Archive**: `{run_dir}`")
+    lines.append(f"- **Archive**: `{run.archive_dir}`")
     lines.append("")
 
-    for rev in meta["reviewers"]:
+    for rev in meta.get("reviewers", []):
         lines.append(f"## Reviewer: `{rev['name']}` (`{rev['status']}`)")
         lines.append(
             f"- `execution_ok`: `{rev['execution_ok']}` | `review_valid`: `{rev['review_valid']}` | "
@@ -1675,10 +2096,9 @@ def format_markdown_report(meta: dict[str, Any], run_dir: Path) -> str:
                 lines.append(f"- **Warning**: {w}")
         if rev.get("error"):
             lines.append(f"- **Error**: {rev['error']}")
-        if rev.get("response_file"):
-            resp_path = run_dir / rev["response_file"]
-            if resp_path.is_file():
-                lines.extend(["", resp_path.read_text(encoding="utf-8").strip()])
+        resp_text = run.responses.get(rev["name"])
+        if resp_text is not None:
+            lines.extend(["", resp_text.strip()])
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -1776,38 +2196,40 @@ def main(argv: list[str] | None = None) -> int:
     if args.timeout <= 0:
         raise ReviewError("--timeout must be greater than 0.")
 
-    resolved_cwd, resolved_cache, _ = resolve_and_validate_paths(args.cwd, args.cache_dir)
-    runs_dir, locks_dir = init_cache_tree(resolved_cache)
-
     if cli.mode == "list":
-        entries = read_index_entries(resolved_cache)
-        shown = list(reversed(entries))[: max(0, args.limit)]
+        archive = ReviewArchive.open_readonly(args.cache_dir)
+        shown = archive.list_runs(limit=args.limit)
         if args.json:
             print(json.dumps(shown, ensure_ascii=False, indent=2))
         elif not shown:
             print("No archived reviews found.")
         else:
             for item in shown:
-                revs = ", ".join(f"{r['name']}:{r['status']}" for r in item.get("reviewers", []))
-                print(f"{item['run_id']}  {item['created_at']}  mode={item['mode']}  cwd={item['cwd']}  [{revs}]")
+                revs_raw = item.get("reviewers")
+                revs = ", ".join(
+                    f"{r.get('name', '?')}:{r.get('status', '?')}"
+                    for r in (revs_raw if isinstance(revs_raw, list) else [])
+                    if isinstance(r, dict)
+                )
+                print(
+                    f"{item.get('run_id', '?')}  {item.get('created_at', '?')}  "
+                    f"mode={item.get('mode', '?')}  cwd={item.get('cwd', '?')}  [{revs}]"
+                )
         return 0
 
     if cli.mode == "show":
         if cli.target is None:
             raise ReviewError("--show requires a non-empty value.")
-        target_dir = resolve_run_ref(resolved_cache, cli.target)
-        meta = load_run_meta(target_dir)
+        archive = ReviewArchive.open_readonly(args.cache_dir)
+        archived = archive.load_run(cli.target)
         if args.json:
-            out = dict(meta)
-            out["responses"] = {
-                r["name"]: (target_dir / r["response_file"]).read_text(encoding="utf-8")
-                for r in meta.get("reviewers", [])
-                if r.get("response_file") and (target_dir / r["response_file"]).is_file()
-            }
-            print(json.dumps(out, ensure_ascii=False, indent=2))
+            print(json.dumps(format_json_report(archived, include_archive_dir=False), ensure_ascii=False, indent=2))
         else:
-            print(format_markdown_report(meta, target_dir), end="")
+            print(format_markdown_report(archived), end="")
         return 0
+
+    resolved_cwd, resolved_cache, _ = resolve_and_validate_paths(args.cwd, args.cache_dir)
+    runs_dir, locks_dir = init_cache_tree(resolved_cache)
 
     if cli.mode == "prune":
         result = prune_archive(resolved_cache, args.keep_days)
@@ -2018,7 +2440,7 @@ def main(argv: list[str] | None = None) -> int:
             else {}
         )
 
-        def _invoke(rname: str) -> dict[str, Any]:
+        def _invoke(rname: str) -> tuple[dict[str, Any], str | None]:
             spec = resolved_specs[rname]
             return run_single_reviewer(
                 reviewer=rname,
@@ -2042,7 +2464,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         with ThreadPoolExecutor(max_workers=len(selected_reviewers)) as pool:
-            reviewer_results = list(pool.map(_invoke, selected_reviewers))
+            execution_results = list(pool.map(_invoke, selected_reviewers))
+
+        reviewer_results = [item for item, _ in execution_results]
+        materialized_responses = {
+            item["name"]: text for item, text in execution_results if text is not None
+        }
 
         meta: dict[str, Any] = {
             "run_id": run_id,
@@ -2061,17 +2488,16 @@ def main(argv: list[str] | None = None) -> int:
         any_resumable = any(r.get("resumable") for r in reviewer_results)
         update_index_and_latest(resolved_cache, meta, update_latest=any_resumable)
 
+        archived_run = ArchivedRun(
+            run_id=run_id,
+            archive_dir=run_dir,
+            meta=meta,
+            responses=materialized_responses,
+        )
         if args.json:
-            json_out = dict(meta)
-            json_out["archive_dir"] = str(run_dir)
-            json_out["responses"] = {
-                r["name"]: (run_dir / r["response_file"]).read_text(encoding="utf-8")
-                for r in reviewer_results
-                if r.get("response_file") and (run_dir / r["response_file"]).is_file()
-            }
-            print(json.dumps(json_out, ensure_ascii=False, indent=2))
+            print(json.dumps(format_json_report(archived_run, include_archive_dir=True), ensure_ascii=False, indent=2))
         else:
-            print(format_markdown_report(meta, run_dir), end="")
+            print(format_markdown_report(archived_run), end="")
 
         ok_count = sum(1 for r in reviewer_results if r["status"] in ("ok", "ok_with_warnings"))
         if ok_count == len(reviewer_results):
