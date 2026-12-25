@@ -178,6 +178,37 @@ def detect_host(explicit_host: str, env: Mapping[str, str]) -> str:
     return "unknown"
 
 
+def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Resolve user home directory from explicit env['HOME'], falling back to Path.home() only when env is None."""
+    if env is None:
+        home_raw = os.environ.get("HOME", "")
+        if home_raw.strip():
+            return Path(home_raw)
+        try:
+            return Path.home()
+        except RuntimeError:
+            return None
+    home_raw = env.get("HOME", "")
+    if home_raw.strip():
+        return Path(home_raw)
+    return None
+
+
+def _expand_user_path(raw: str, *, env: Mapping[str, str] | None = None) -> str:
+    """Expand leading '~' or '~/' strictly against env['HOME'] when env is supplied."""
+    if not raw.startswith("~"):
+        return raw
+    if raw == "~" or raw.startswith("~/"):
+        home = _resolve_home_dir(env)
+        if home is None:
+            raise ReviewError(f"Cannot expand '~' in path {raw!r}: HOME is not set.")
+        if raw == "~":
+            return str(home)
+        home_str = str(home).rstrip("/")
+        return f"{home_str}{raw[1:]}" or "/"
+    return os.path.expanduser(raw)
+
+
 def _parse_semver(dirname: str) -> tuple[int, ...]:
     nums = [int(p) for p in re.findall(r"\d+", dirname)]
     return tuple(nums) if nums else (0,)
@@ -190,11 +221,15 @@ def resolve_binary(name: str, env: Mapping[str, str] | None = None) -> Path | No
     if found:
         return Path(os.path.realpath(found))
 
+    home_dir = _resolve_home_dir(env)
+    if home_dir is None:
+        return None
+
     if name == "codex":
-        nvm_root = Path.home() / ".nvm" / "versions" / "node"
+        nvm_root = home_dir / ".nvm" / "versions" / "node"
         if nvm_root.is_dir():
             candidates = [
-                ( _parse_semver(entry.name), entry / "bin" / "codex" )
+                (_parse_semver(entry.name), entry / "bin" / "codex")
                 for entry in nvm_root.iterdir()
                 if entry.is_dir() and (entry / "bin" / "codex").is_file()
             ]
@@ -202,7 +237,7 @@ def resolve_binary(name: str, env: Mapping[str, str] | None = None) -> Path | No
                 if os.access(candidate, os.X_OK):
                     return Path(os.path.realpath(candidate.parent)) / candidate.name
 
-    local_bin = Path.home() / ".local" / "bin" / name
+    local_bin = home_dir / ".local" / "bin" / name
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
         return Path(os.path.realpath(local_bin))
     return None
@@ -343,17 +378,22 @@ def _is_genuine_non_git_error(returncode: int, stderr_text: str) -> bool:
     return fatal_lines[0].lower().startswith(_NON_GIT_STDERR_PREFIXES)
 
 
-def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
+def _check_inaccessible_ancestor_git(
+    resolved_cwd: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
     """Fail fast if an ancestor .git entry exists but is unreadable, unsearchable, or corrupt."""
-    if os.environ.get("GIT_DIR"):
+    effective_env = os.environ if env is None else env
+    if effective_env.get("GIT_DIR"):
         return
-    across_fs = os.environ.get("GIT_DISCOVERY_ACROSS_FILESYSTEM", "").strip().lower() in (
+    across_fs = effective_env.get("GIT_DISCOVERY_ACROSS_FILESYSTEM", "").strip().lower() in (
         "1",
         "true",
         "yes",
         "on",
     )
-    ceilings_raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    ceilings_raw = effective_env.get("GIT_CEILING_DIRECTORIES", "")
     ceilings = {
         Path(os.path.realpath(entry))
         for entry in ceilings_raw.split(os.pathsep)
@@ -473,17 +513,24 @@ def _run_git_raw(
     config_overrides: list[str],
     *,
     timeout: float | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     effective_timeout = GIT_SNAPSHOT_TIMEOUT_SEC if timeout is None else timeout
-    cmd = ["git", "-C", str(cwd), *config_overrides, *args]
+    base_env = os.environ if env is None else env
     op_label = " ".join(args[:2]) if args else "git"
+    git_bin = shutil.which("git", path=base_env.get("PATH", ""))
+    if git_bin is None:
+        raise ReviewError(
+            f"Failed to run Git {op_label} in {cwd}: git executable not found on PATH."
+        )
+    cmd = [git_bin, "-C", str(cwd), *config_overrides, *args]
     try:
         return subprocess.run(
             cmd,
             capture_output=True,
             timeout=effective_timeout,
             stdin=subprocess.DEVNULL,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANGUAGE": "C"},
+            env={**base_env, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANGUAGE": "C"},
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -500,10 +547,10 @@ def _run_git_raw(
         raise ReviewError(f"Failed to run Git {op_label} in {cwd}: {exc}") from exc
 
 
-def _resolve_target_cwd(cwd: Path | str) -> Path:
+def _resolve_target_cwd(cwd: Path | str, *, env: Mapping[str, str] | None = None) -> Path:
     """Validate target working directory exists and resolve user home and symlinks."""
     cwd_raw = str(cwd)
-    cwd_expanded = os.path.expanduser(cwd_raw)
+    cwd_expanded = _expand_user_path(cwd_raw, env=env)
     if not os.path.exists(cwd_expanded):
         raise ReviewError(f"--cwd does not exist: {cwd_raw}")
     if not os.path.isdir(cwd_expanded):
@@ -517,8 +564,9 @@ def _run_git_checked(
     config_overrides: list[str],
     *,
     op_name: str,
+    env: Mapping[str, str] | None = None,
 ) -> str:
-    proc = _run_git_raw(cwd, args, config_overrides)
+    proc = _run_git_raw(cwd, args, config_overrides, env=env)
     if proc.returncode != 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ReviewError(
@@ -531,6 +579,7 @@ def _discover_git_root(
     resolved_cwd: Path,
     *,
     timeout: float | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path | None:
     """Discover canonical Git top-level directory for resolved_cwd, failing fast on operational errors."""
     effective_timeout = GIT_DISCOVERY_TIMEOUT_SEC if timeout is None else timeout
@@ -539,6 +588,7 @@ def _discover_git_root(
         ["rev-parse", "--show-toplevel"],
         list(_GIT_BASE_OVERRIDES),
         timeout=effective_timeout,
+        env=env,
     )
     if proc.returncode == 0:
         top = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
@@ -548,7 +598,7 @@ def _discover_git_root(
 
     stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
     if _is_genuine_non_git_error(proc.returncode, stderr_text):
-        _check_inaccessible_ancestor_git(resolved_cwd)
+        _check_inaccessible_ancestor_git(resolved_cwd, env=env)
         return None
     raise ReviewError(
         f"Git root discovery failed for {resolved_cwd} (exit {proc.returncode}): {stderr_text or 'unknown error'}"
@@ -566,9 +616,14 @@ def _is_missing_head_revision_error(returncode: int, stderr_text: str) -> bool:
     return len(lines) == 1 and lines[0].lower() == _UNBORN_HEAD_STDERR
 
 
-def _has_committed_head(cwd: Path, config_overrides: list[str]) -> bool:
+def _has_committed_head(
+    cwd: Path,
+    config_overrides: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
     """Return True if HEAD resolves to a commit, False only for a genuine unborn branch, else raise ReviewError."""
-    head_proc = _run_git_raw(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], config_overrides)
+    head_proc = _run_git_raw(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], config_overrides, env=env)
     if head_proc.returncode == 0:
         resolved_oid = head_proc.stdout.decode("utf-8", errors="replace").strip()
         if not resolved_oid:
@@ -581,7 +636,7 @@ def _has_committed_head(cwd: Path, config_overrides: list[str]) -> bool:
             f"Git rev-parse --verify HEAD^{{commit}} failed in {cwd} (exit {head_proc.returncode}): {head_err or 'unknown error'}"
         )
 
-    sym_proc = _run_git_raw(cwd, ["symbolic-ref", "--quiet", "HEAD"], config_overrides)
+    sym_proc = _run_git_raw(cwd, ["symbolic-ref", "--quiet", "HEAD"], config_overrides, env=env)
     sym_ref = sym_proc.stdout.decode("utf-8", errors="replace").strip()
     sym_err = sym_proc.stderr.decode("utf-8", errors="replace").strip()
     if sym_proc.returncode != 0 or not sym_ref.startswith("refs/"):
@@ -593,7 +648,7 @@ def _has_committed_head(cwd: Path, config_overrides: list[str]) -> bool:
             detail = f"unexpected symbolic-ref output {sym_ref!r} (exit {sym_proc.returncode})"
         raise ReviewError(f"Git HEAD verification failed in {cwd}: {detail} (rev-parse stderr: {head_err})")
 
-    ref_proc = _run_git_raw(cwd, ["show-ref", "--verify", "--quiet", "--", sym_ref], config_overrides)
+    ref_proc = _run_git_raw(cwd, ["show-ref", "--verify", "--quiet", "--", sym_ref], config_overrides, env=env)
     ref_out = ref_proc.stdout.decode("utf-8", errors="replace").strip()
     ref_err = ref_proc.stderr.decode("utf-8", errors="replace").strip()
     if ref_proc.returncode == 1 and not ref_out and not ref_err:
@@ -605,7 +660,11 @@ def _has_committed_head(cwd: Path, config_overrides: list[str]) -> bool:
     raise ReviewError(f"Git HEAD verification failed in {cwd}: {detail}")
 
 
-def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
+def collect_git_snapshot(
+    cwd: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, dict[str, Any]]:
     """Collect a read-only Git status/diff snapshot while neutralizing external drivers/filters.
 
     Distinguishes genuine non-Git directories and genuine unborn ``HEAD`` repositories (collecting
@@ -616,10 +675,10 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
     Memory caveat: raw ``git diff`` stdout is captured in full in memory before applying the 64 KiB
     (``GIT_DIFF_MAX_BYTES``) UTF-8 line/codepoint truncation cap; streaming capture is deferred.
     """
-    resolved_cwd = _resolve_target_cwd(cwd)
+    resolved_cwd = _resolve_target_cwd(cwd, env=env)
 
     base_overrides = list(_GIT_BASE_OVERRIDES)
-    git_root = _discover_git_root(resolved_cwd, timeout=GIT_SNAPSHOT_TIMEOUT_SEC)
+    git_root = _discover_git_root(resolved_cwd, timeout=GIT_SNAPSHOT_TIMEOUT_SEC, env=env)
     if git_root is None:
         return (
             "[GIT CONTEXT]\nTarget cwd is not inside a Git work tree. Inspect files directly via read-only tools.\n",
@@ -630,6 +689,7 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
         resolved_cwd,
         ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge|required)$"],
         base_overrides,
+        env=env,
     )
     filter_err = filter_proc.stderr.decode("utf-8", errors="replace").strip()
     if not (filter_proc.returncode == 0 or (filter_proc.returncode == 1 and not filter_err)):
@@ -654,7 +714,7 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
     full_overrides = [*base_overrides, *filter_overrides]
 
     def _git_checked(args: list[str], *, op_name: str) -> str:
-        return _run_git_checked(resolved_cwd, args, full_overrides, op_name=op_name)
+        return _run_git_checked(resolved_cwd, args, full_overrides, op_name=op_name, env=env)
 
     status_text = _git_checked(["status", "--porcelain=v1", "-uall"], op_name="status")
     untracked_files = [line[3:] for line in status_text.split("\n") if line.startswith("?? ")]
@@ -666,7 +726,7 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
         if line.startswith("160000 ") and "\t" in line
     ]
 
-    has_head = _has_committed_head(resolved_cwd, full_overrides)
+    has_head = _has_committed_head(resolved_cwd, full_overrides, env=env)
     diff_flags = ["--no-ext-diff", "--no-textconv", "--no-color"]
     if has_head:
         stat_text = _git_checked(["diff", *diff_flags, "--stat", "HEAD"], op_name="diff --stat HEAD")
@@ -2002,22 +2062,26 @@ def _is_same_or_inside(parent: Path, candidate: Path) -> bool:
     return common == parent
 
 
-def _resolve_archive_root(cache_dir: Path | str) -> Path:
+def _resolve_archive_root(cache_dir: Path | str, *, env: Mapping[str, str] | None = None) -> Path:
     """Validate non-empty archive path and resolve user home and symlinks."""
     cache_raw = str(cache_dir)
     if not cache_raw.strip():
         raise ReviewError("Archive cache_dir must be non-empty.")
-    return Path(os.path.realpath(os.path.expanduser(cache_raw)))
+    return Path(os.path.realpath(_expand_user_path(cache_raw, env=env)))
 
 
 def _validate_workspace_hygiene(
-    cwd: Path | str, cache_dir: Path | str
+    cwd: Path | str,
+    cache_dir: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[Path, Path, Path | None]:
     """Validate Workspace Hygiene for cwd and cache_dir without creating directories."""
-    resolved_cache = _resolve_archive_root(cache_dir)
-    resolved_cwd = _resolve_target_cwd(cwd)
+    effective_env = os.environ if env is None else env
+    resolved_cache = _resolve_archive_root(cache_dir, env=env)
+    resolved_cwd = _resolve_target_cwd(cwd, env=env)
 
-    git_root = _discover_git_root(resolved_cwd)
+    git_root = _discover_git_root(resolved_cwd, env=env)
     if git_root is not None:
         if _is_same_or_inside(git_root, resolved_cache):
             raise ReviewError(
@@ -2027,8 +2091,16 @@ def _validate_workspace_hygiene(
         if resolved_cache == resolved_cwd:
             raise ReviewError(f"Refusing --cache-dir equal to target working directory {resolved_cwd}.")
         if _is_same_or_inside(resolved_cwd, resolved_cache):
-            xdg_raw = os.environ.get("XDG_CACHE_HOME") or "~/.cache"
-            xdg_cache_root = Path(os.path.realpath(os.path.expanduser(xdg_raw)))
+            xdg_raw = effective_env.get("XDG_CACHE_HOME", "")
+            if xdg_raw.strip():
+                xdg_cache_root: Path | None = Path(os.path.realpath(_expand_user_path(xdg_raw, env=env)))
+            else:
+                home_dir = _resolve_home_dir(env)
+                xdg_cache_root = Path(os.path.realpath(home_dir / ".cache")) if home_dir is not None else None
+            if xdg_cache_root is None:
+                raise ReviewError(
+                    f"Refusing --cache-dir {resolved_cache} inside non-Git working directory {resolved_cwd} (no XDG_CACHE_HOME or HOME configured)."
+                )
             if not _is_same_or_inside(xdg_cache_root, resolved_cache):
                 raise ReviewError(
                     f"Refusing --cache-dir {resolved_cache} inside non-Git working directory {resolved_cwd} (outside XDG cache root {xdg_cache_root})."
@@ -2868,8 +2940,8 @@ def _read_resume_parent_meta(run_fd: int, run_id: str) -> _ParsedParentMeta:
 class ReadOnlyArchive:
     """Non-mutating, POSIX-contained reader for a Review Archive."""
 
-    def __init__(self, cache_dir: Path | str) -> None:
-        self._root = Path(os.path.realpath(os.path.expanduser(str(cache_dir))))
+    def __init__(self, cache_dir: Path | str, *, env: Mapping[str, str] | None = None) -> None:
+        self._root = _resolve_archive_root(cache_dir, env=env)
 
     @property
     def root(self) -> Path:
@@ -3337,14 +3409,25 @@ class ReviewArchive(ReadOnlyArchive):
         return self._git_root
 
     @classmethod
-    def open_readonly(cls, cache_dir: Path | str) -> ReadOnlyArchive:
+    def open_readonly(
+        cls,
+        cache_dir: Path | str,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> ReadOnlyArchive:
         """Open an archive strictly for non-mutating reads without --cwd validation."""
-        return ReadOnlyArchive(cache_dir)
+        return ReadOnlyArchive(cache_dir, env=env)
 
     @classmethod
-    def open(cls, cwd: Path | str, cache_dir: Path | str) -> "ReviewArchive":
+    def open(
+        cls,
+        cwd: Path | str,
+        cache_dir: Path | str,
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> "ReviewArchive":
         """Open a writable Review Archive, validating Workspace Hygiene eagerly."""
-        resolved_cwd, resolved_cache, git_root = _validate_workspace_hygiene(cwd, cache_dir)
+        resolved_cwd, resolved_cache, git_root = _validate_workspace_hygiene(cwd, cache_dir, env=env)
         return cls(resolved_cache, cwd=resolved_cwd, git_root=git_root)
 
     def resolve_resume_parent(self, run_ref: str) -> ResumeParent:
@@ -3376,9 +3459,11 @@ class ReviewArchive(ReadOnlyArchive):
         cli_version: str,
         binary_path: Path | str,
         checks: Mapping[str, Any],
+        *,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         """Persist a smoke-test Attestation record atomically under a single archive .lock."""
-        root = _resolve_archive_root(cache_dir)
+        root = _resolve_archive_root(cache_dir, env=env)
         if reviewer not in VALID_BACKENDS:
             raise ReviewError(f"Unknown reviewer {reviewer!r}. Valid choices: {', '.join(VALID_BACKENDS)}")
         if not isinstance(cli_version, str) or not cli_version.strip():
@@ -4248,7 +4333,7 @@ def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _Pre
         if request.cache_dir is not None
         else (env.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review")
     )
-    archive = ReviewArchive.open(request.cwd, cache_dir)
+    archive = ReviewArchive.open(request.cwd, cache_dir, env=env)
     resolved_cwd = archive.cwd
     resolved_cache = archive.root
 
@@ -4444,7 +4529,7 @@ def run_review(
     git_coverage: dict[str, Any] | None = None
     git_snapshot = ""
     if prepared.mode == "code" and not prepared.is_resume:
-        git_snapshot, git_coverage = collect_git_snapshot(prepared.archive.cwd)
+        git_snapshot, git_coverage = collect_git_snapshot(prepared.archive.cwd, env=effective_env)
 
     assembled_prompt = assemble_prompt(
         mode=prepared.mode,
@@ -4655,7 +4740,7 @@ def _probe_single_reviewer(
 def probe_reviewers(cache_dir: Path | str, *, env: Mapping[str, str] | None = None) -> ReviewerProbeReport:
     """Probe all Reviewer CLIs and Attestations read-only without --cwd checks or archive writes."""
     effective_env = os.environ if env is None else env
-    archive = ReviewArchive.open_readonly(cache_dir)
+    archive = ReviewArchive.open_readonly(cache_dir, env=effective_env)
     attestations = archive.load_attestations()
     results = tuple(
         _probe_single_reviewer(name, attestations.get(name), effective_env)
@@ -4669,11 +4754,11 @@ def probe_reviewers(cache_dir: Path | str, *, env: Mapping[str, str] | None = No
 # ---------------------------------------------------------------------------
 
 
-def read_proposal_input(input_file: str) -> str:
+def read_proposal_input(input_file: str, *, env: Mapping[str, str] | None = None) -> str:
     if input_file == "-":
         text = sys.stdin.read()
     else:
-        p = Path(os.path.expanduser(input_file))
+        p = Path(_expand_user_path(input_file, env=env))
         if not p.is_file():
             raise ReviewError(f"--input-file not found: {input_file}")
         text = p.read_text(encoding="utf-8", errors="replace")
@@ -4738,7 +4823,8 @@ def format_markdown_report(run: ArchivedRun) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _build_arg_parser() -> argparse.ArgumentParser:
+def _build_arg_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
+    effective_env = os.environ if env is None else env
     parser = argparse.ArgumentParser(description="Cross-AI read-only plan/code review runner.")
     parser.add_argument("--reviewer", default="auto", help="codex, claude, agy, comma-list, auto, or all (with --resume).")
     parser.add_argument("--host", default="auto", help="Explicit host (agy, claude, codex).")
@@ -4770,7 +4856,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-days", type=int, default=30, help="Retention window in days for --prune.")
     parser.add_argument(
         "--cache-dir",
-        default=os.environ.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review",
+        default=effective_env.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review",
         help="Archive root directory (must stay outside target Git repository).",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON summary to stdout.")
@@ -4855,7 +4941,8 @@ def _build_review_request_from_args(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _build_arg_parser()
+    cli_env = os.environ
+    parser = _build_arg_parser(cli_env)
     args = parser.parse_args(argv)
     cli = resolve_cli_mode(args)
 
@@ -4863,7 +4950,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ReviewError("--timeout must be greater than 0.")
 
     if cli.mode == "list":
-        archive = ReviewArchive.open_readonly(args.cache_dir)
+        archive = ReviewArchive.open_readonly(args.cache_dir, env=cli_env)
         shown = archive.list_runs(limit=args.limit)
         if args.json:
             print(json.dumps(shown, ensure_ascii=False, indent=2))
@@ -4886,7 +4973,7 @@ def main(argv: list[str] | None = None) -> int:
     if cli.mode == "show":
         if cli.target is None:
             raise ReviewError("--show requires a non-empty value.")
-        archive = ReviewArchive.open_readonly(args.cache_dir)
+        archive = ReviewArchive.open_readonly(args.cache_dir, env=cli_env)
         archived = archive.load_run(cli.target)
         if args.json:
             print(json.dumps(format_json_report(archived, include_archive_dir=False), ensure_ascii=False, indent=2))
@@ -4895,7 +4982,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cli.mode == "check_backends":
-        report = probe_reviewers(args.cache_dir, env=os.environ)
+        report = probe_reviewers(args.cache_dir, env=cli_env)
         if args.json:
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         else:
@@ -4903,7 +4990,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cli.mode == "prune":
-        archive = ReviewArchive.open(args.cwd, args.cache_dir)
+        archive = ReviewArchive.open(args.cwd, args.cache_dir, env=cli_env)
         result = archive.prune(args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -4918,13 +5005,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     base_request = _build_review_request_from_args(args, cli)
-    prepared = _preflight_review(base_request, env=os.environ)
-    proposal_text = read_proposal_input(args.input_file)
+    prepared = _preflight_review(base_request, env=cli_env)
+    proposal_text = read_proposal_input(args.input_file, env=cli_env)
     request = replace(base_request, proposal=proposal_text)
 
     lifecycle = _InvocationLifecycle()
     with lifecycle.install_signal_handlers():
-        run_result = run_review(request, env=os.environ, _prepared=prepared, _lifecycle=lifecycle)
+        run_result = run_review(request, env=cli_env, _prepared=prepared, _lifecycle=lifecycle)
 
     if args.json:
         print(

@@ -219,18 +219,16 @@ class GitSnapshotFailFastTests(unittest.TestCase):
             ):
                 with self.subTest(fake_git=label):
                     _create_mock_bin(fake_bin, "git", script_body, shebang="")
-                    with mock.patch.dict(os.environ, {"PATH": str(fake_bin)}):
-                        with self.assertRaises(review.ReviewError) as ctx:
-                            review.collect_git_snapshot(work)
-                        self.assertIn(expected_substr, str(ctx.exception))
+                    with self.assertRaises(review.ReviewError) as ctx:
+                        review.collect_git_snapshot(work, env={"PATH": str(fake_bin)})
+                    self.assertIn(expected_substr, str(ctx.exception))
 
             # Missing git binary on PATH
             empty_bin = root / "empty_bin"
             empty_bin.mkdir()
-            with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
-                with self.assertRaises(review.ReviewError) as ctx_missing:
-                    review.collect_git_snapshot(work)
-                self.assertIn("Failed to run Git", str(ctx_missing.exception))
+            with self.assertRaises(review.ReviewError) as ctx_missing:
+                review.collect_git_snapshot(work, env={"PATH": str(empty_bin)})
+            self.assertIn("Failed to run Git", str(ctx_missing.exception))
 
             # Timeout on rev-parse (single Python process so killing closes pipes immediately)
             _create_mock_bin(
@@ -239,12 +237,9 @@ class GitSnapshotFailFastTests(unittest.TestCase):
                 "import time\ntime.sleep(10)\n",
                 shebang=f"#!{sys.executable}",
             )
-            with (
-                mock.patch.dict(os.environ, {"PATH": str(fake_bin)}),
-                mock.patch.object(review, "GIT_SNAPSHOT_TIMEOUT_SEC", 0.2),
-            ):
+            with mock.patch.object(review, "GIT_SNAPSHOT_TIMEOUT_SEC", 0.2):
                 with self.assertRaises(review.ReviewError) as ctx_timeout:
-                    review.collect_git_snapshot(work)
+                    review.collect_git_snapshot(work, env={"PATH": str(fake_bin)})
                 self.assertIn("timed out", str(ctx_timeout.exception))
 
             # Mount boundary stderr still returns genuine non-Git fallback
@@ -259,10 +254,9 @@ class GitSnapshotFailFastTests(unittest.TestCase):
                 ),
                 shebang="",
             )
-            with mock.patch.dict(os.environ, {"PATH": str(fake_bin)}):
-                snap, cov = review.collect_git_snapshot(work)
-                self.assertEqual(cov, {"is_git_repo": False})
-                self.assertIn("not inside a Git work tree", snap)
+            snap, cov = review.collect_git_snapshot(work, env={"PATH": str(fake_bin)})
+            self.assertEqual(cov, {"is_git_repo": False})
+            self.assertIn("not inside a Git work tree", snap)
 
 
 def _install_delegating_git_wrapper(bin_dir: Path, real_git: str) -> None:
@@ -405,18 +399,17 @@ class GitSnapshotCommandFailureTests(unittest.TestCase):
             )
             for target, code, stderr_msg, expected_substr in committed_cases:
                 with self.subTest(repo="committed", target=target, code=code):
-                    with mock.patch.dict(
-                        os.environ,
-                        {
-                            "PATH": str(fake_bin),
-                            "FAIL_GIT_TARGET": target,
-                            "FAIL_GIT_CODE": code,
-                            "FAIL_GIT_STDERR": stderr_msg,
-                        },
-                    ):
-                        with self.assertRaises(review.ReviewError) as ctx:
-                            review.collect_git_snapshot(repo)
-                        self.assertIn(expected_substr, str(ctx.exception))
+                    with self.assertRaises(review.ReviewError) as ctx:
+                        review.collect_git_snapshot(
+                            repo,
+                            env={
+                                "PATH": str(fake_bin),
+                                "FAIL_GIT_TARGET": target,
+                                "FAIL_GIT_CODE": code,
+                                "FAIL_GIT_STDERR": stderr_msg,
+                            },
+                        )
+                    self.assertIn(expected_substr, str(ctx.exception))
 
             unborn_cases = (
                 ("diff_cached_stat", "128", "synthetic cached stat failure"),
@@ -426,26 +419,25 @@ class GitSnapshotCommandFailureTests(unittest.TestCase):
             )
             for target, code, stderr_msg in unborn_cases:
                 with self.subTest(repo="unborn", target=target):
-                    with mock.patch.dict(
-                        os.environ,
-                        {
-                            "PATH": str(fake_bin),
-                            "FAIL_GIT_TARGET": target,
-                            "FAIL_GIT_CODE": code,
-                            "FAIL_GIT_STDERR": stderr_msg,
-                        },
-                    ):
-                        with self.assertRaises(review.ReviewError) as ctx:
-                            review.collect_git_snapshot(unborn)
-                        self.assertIn(stderr_msg, str(ctx.exception))
+                    with self.assertRaises(review.ReviewError) as ctx:
+                        review.collect_git_snapshot(
+                            unborn,
+                            env={
+                                "PATH": str(fake_bin),
+                                "FAIL_GIT_TARGET": target,
+                                "FAIL_GIT_CODE": code,
+                                "FAIL_GIT_STDERR": stderr_msg,
+                            },
+                        )
+                    self.assertIn(stderr_msg, str(ctx.exception))
 
             # Timeout during diff
-            with (
-                mock.patch.dict(os.environ, {"PATH": str(fake_bin), "FAIL_GIT_TARGET": "diff_timeout"}),
-                mock.patch.object(review, "GIT_SNAPSHOT_TIMEOUT_SEC", 0.2),
-            ):
+            with mock.patch.object(review, "GIT_SNAPSHOT_TIMEOUT_SEC", 0.2):
                 with self.assertRaises(review.ReviewError) as ctx_timeout:
-                    review.collect_git_snapshot(repo)
+                    review.collect_git_snapshot(
+                        repo,
+                        env={"PATH": str(fake_bin), "FAIL_GIT_TARGET": "diff_timeout"},
+                    )
                 self.assertIn("timed out", str(ctx_timeout.exception))
 
 
@@ -705,19 +697,18 @@ class GitUnbornHeadTests(unittest.TestCase):
             )
             for target, code, stderr_msg, stdout_msg, expected_substr in wrapper_cases:
                 with self.subTest(target=target, code=code, expected_substr=expected_substr):
-                    with mock.patch.dict(
-                        os.environ,
-                        {
-                            "PATH": str(fake_bin),
-                            "FAIL_GIT_TARGET": target,
-                            "FAIL_GIT_CODE": code,
-                            "FAIL_GIT_STDERR": stderr_msg,
-                            "FAIL_GIT_STDOUT": stdout_msg,
-                        },
-                    ):
-                        with self.assertRaises(review.ReviewError) as ctx_wrap:
-                            review.collect_git_snapshot(unborn)
-                        self.assertIn(expected_substr, str(ctx_wrap.exception))
+                    with self.assertRaises(review.ReviewError) as ctx_wrap:
+                        review.collect_git_snapshot(
+                            unborn,
+                            env={
+                                "PATH": str(fake_bin),
+                                "FAIL_GIT_TARGET": target,
+                                "FAIL_GIT_CODE": code,
+                                "FAIL_GIT_STDERR": stderr_msg,
+                                "FAIL_GIT_STDOUT": stdout_msg,
+                            },
+                        )
+                    self.assertIn(expected_substr, str(ctx_wrap.exception))
 
 
 VALID_FIVE_SECTION_REVIEW = """## Verdict

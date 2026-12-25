@@ -3,18 +3,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 import dataclasses
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 import unittest
 from unittest import mock
@@ -72,9 +77,16 @@ class _RaisingStream:
         pass
 
 
-def _create_mock_bin(directory: Path, name: str, script_body: str) -> Path:
+def _create_mock_bin(
+    directory: Path,
+    name: str,
+    script_body: str,
+    *,
+    shebang: str = "#!/usr/bin/env python3",
+) -> Path:
     path = directory / name
-    path.write_text(f"#!/usr/bin/env python3\n{script_body}\n", encoding="utf-8")
+    prefix = f"{shebang}\n" if shebang else ""
+    path.write_text(f"{prefix}{script_body}\n", encoding="utf-8")
     os.chmod(path, 0o755)
     return path
 
@@ -854,6 +866,20 @@ class SharedPreflightPolicyTests(unittest.TestCase):
             parent_id = _seed_partial_parent(bin_dir, cwd, cache)
             env = _clean_host_env(bin_dir)
 
+            # Seed an isolated=True Claude parent to verify bidirectional --isolated mismatch
+            _install_fake_clis(bin_dir)
+            iso_parent = review.run_review(
+                review.ReviewRequest(
+                    proposal="Seed isolated parent",
+                    cwd=cwd,
+                    cache_dir=cache,
+                    reviewer="claude",
+                    host="agy",
+                    isolated=True,
+                ),
+                env=env,
+            )
+
             resume_errors: list[tuple[Any, str]] = [
                 (
                     review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, host="agy", resume="codex:codex-sid-1"),
@@ -881,6 +907,10 @@ class SharedPreflightPolicyTests(unittest.TestCase):
                 ),
                 (
                     review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, reviewer="codex", host="agy", isolated=True, resume=parent_id),
+                    "--isolated mismatch",
+                ),
+                (
+                    review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, reviewer="claude", host="agy", isolated=False, resume=iso_parent.run_id),
                     "--isolated mismatch",
                 ),
                 (
@@ -1265,3 +1295,966 @@ class CliPreflightBeforeInputAndDelegationTests(unittest.TestCase):
                         ["--host", "agy", "--reviewer", "claude", "--cwd", str(cwd), "--cache-dir", str(cache)]
                     )
                 self.assertEqual(rc_fail, 1)
+
+
+def _make_isolated_sys_bin(directory: Path) -> Path:
+    """Create a minimal bin directory containing only python3, env, and git (no host CLIs)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    os.symlink(sys.executable, directory / "python3")
+    for tool in ("env", "git"):
+        found = shutil.which(tool)
+        if found:
+            os.symlink(found, directory / tool)
+    return directory
+
+
+class RunReviewEnvIsolationTests(unittest.TestCase):
+    def test_injected_home_binary_discovery_and_tilde_expansion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_bin = _make_isolated_sys_bin(root / "sys_bin")
+            fake_home = root / "fake_home"
+            fake_home.mkdir()
+            work_dir = fake_home / "work"
+            work_dir.mkdir()
+
+            # 1. Stage two nvm versions for codex: v22.14.0 (higher semver, symlinked with fake node) vs v20.10.0
+            old_nvm_bin = fake_home / ".nvm" / "versions" / "node" / "v20.10.0" / "bin"
+            old_nvm_bin.mkdir(parents=True)
+            _create_mock_bin(
+                old_nvm_bin,
+                "codex",
+                'import sys\nsys.stderr.write("wrong old nvm codex\\n")\nsys.exit(1)\n',
+            )
+
+            new_ver_dir = fake_home / ".nvm" / "versions" / "node" / "v22.14.0"
+            new_nvm_bin = new_ver_dir / "bin"
+            new_pkg_bin = new_ver_dir / "lib" / "node_modules" / "@openai" / "codex" / "bin"
+            new_nvm_bin.mkdir(parents=True)
+            new_pkg_bin.mkdir(parents=True)
+            _create_mock_bin(
+                new_nvm_bin,
+                "node",
+                "import runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n",
+            )
+            codex_js = new_pkg_bin / "codex.js"
+            codex_js.write_text(
+                f"#!/usr/bin/env node\n"
+                f"import json, os, sys\n"
+                f"if '--version' in sys.argv:\n"
+                f"    print('codex-cli 0.179.0')\n"
+                f"    sys.exit(0)\n"
+                f"_ = sys.stdin.read()\n"
+                f"assert os.environ['PATH'].split(os.pathsep)[0] == {str(new_nvm_bin.resolve())!r}\n"
+                f"out_idx = sys.argv.index('-o') + 1\n"
+                f"open(sys.argv[out_idx], 'w', encoding='utf-8').write({VALID_FIVE_SECTION_REVIEW!r})\n"
+                f"print(json.dumps({{'type': 'thread.started', 'thread_id': 'codex-nvm-sid'}}))\n"
+                f"print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'command_execution', 'status': 'completed', 'exit_code': 0, 'aggregated_output': 'ok', 'command': 'cat a.py'}}}}))\n"
+                f"print(json.dumps({{'type': 'turn.completed'}}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(codex_js, 0o755)
+            nvm_codex_link = new_nvm_bin / "codex"
+            os.symlink(os.path.relpath(codex_js, new_nvm_bin), nvm_codex_link)
+
+            # 2. Stage claude & agy solely under fake_home/.local/bin
+            local_bin = fake_home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            _create_mock_bin(
+                local_bin,
+                "claude",
+                f"""
+import json, sys
+if "--version" in sys.argv:
+    print("2.1.335")
+    sys.exit(0)
+_ = sys.stdin.read()
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "claude-local-sid", "result": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+""",
+            )
+            _create_mock_bin(
+                local_bin,
+                "agy",
+                f"""
+import json, sys
+if "--version" in sys.argv:
+    print("1.6.3")
+    sys.exit(0)
+print(json.dumps({{
+    "status": "SUCCESS", "conversation_id": "agy-local-sid",
+    "response": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+""",
+            )
+
+            isolated_env = {
+                "PATH": str(sys_bin),
+                "HOME": str(fake_home),
+            }
+
+            # Explicit tilde cwd & tilde cache_dir discover all 3 Reviewers via injected HOME
+            res_explicit = review.run_review(
+                review.ReviewRequest(
+                    proposal="Verify injected HOME binary discovery and tilde expansion.",
+                    cwd="~/work",
+                    cache_dir="~/custom-cache",
+                    reviewer="codex,claude,agy",
+                    host="unknown",
+                ),
+                env=isolated_env,
+            )
+            self.assertEqual(res_explicit.exit_code, 0)
+            self.assertEqual(res_explicit.cwd, str(work_dir.resolve()))
+            self.assertEqual(res_explicit.archive_dir.parent.parent, (fake_home / "custom-cache").resolve())
+            self.assertEqual([o.name for o in res_explicit.outcomes], ["codex", "claude", "agy"])
+
+            # CROSS_AI_REVIEW_CACHE_DIR tilde expansion when cache_dir is None
+            env_cache_override = {**isolated_env, "CROSS_AI_REVIEW_CACHE_DIR": "~/env-cache"}
+            res_env_cache = review.run_review(
+                review.ReviewRequest(
+                    proposal="Verify CROSS_AI_REVIEW_CACHE_DIR tilde expansion.",
+                    cwd="~/work",
+                    cache_dir=None,
+                    reviewer="claude",
+                    host="agy",
+                ),
+                env=env_cache_override,
+            )
+            self.assertEqual(res_env_cache.exit_code, 0)
+            self.assertEqual(res_env_cache.archive_dir.parent.parent, (fake_home / "env-cache").resolve())
+
+            # Default cache_dir=None resolves to ~/.cache/cross-ai-review under injected HOME
+            res_default_cache = review.run_review(
+                review.ReviewRequest(
+                    proposal="Verify default cache dir under injected HOME.",
+                    cwd="~/work",
+                    cache_dir=None,
+                    reviewer="agy",
+                    host="codex",
+                ),
+                env=isolated_env,
+            )
+            self.assertEqual(res_default_cache.exit_code, 0)
+            default_cache_root = (fake_home / ".cache" / "cross-ai-review").resolve()
+            self.assertEqual(res_default_cache.archive_dir.parent.parent, default_cache_root)
+
+            # probe_reviewers expands tilde cache_dir and discovers nvm/local binaries via injected env
+            review.ReviewArchive.record_attestation(
+                "~/.cache/cross-ai-review",
+                "codex",
+                "codex-cli 0.179.0",
+                nvm_codex_link,
+                {"workspace_unchanged": True},
+                env=isolated_env,
+            )
+            probe_report = review.probe_reviewers("~/.cache/cross-ai-review", env=isolated_env)
+            self.assertEqual(probe_report.cache_dir, default_cache_root)
+            by_name = {r.name: r for r in probe_report.reviewers}
+            self.assertEqual(by_name["codex"].status, "attested")
+            self.assertEqual(by_name["codex"].binary_path, str(new_nvm_bin.resolve() / "codex"))
+            self.assertEqual(by_name["claude"].status, "unattested")
+            self.assertEqual(by_name["claude"].binary_path, str((local_bin / "claude").resolve()))
+            self.assertEqual(by_name["agy"].status, "unattested")
+            self.assertEqual(by_name["agy"].binary_path, str((local_bin / "agy").resolve()))
+
+            # Missing or empty HOME in injected env must NOT fall back to host Path.home()
+            for no_home_env in ({"PATH": str(sys_bin)}, {"PATH": str(sys_bin), "HOME": ""}, {"PATH": str(sys_bin), "HOME": "   "}):
+                with self.subTest(no_home_env=no_home_env):
+                    self.assertIsNone(review.resolve_binary("codex", no_home_env))
+                    self.assertIsNone(review.resolve_binary("claude", no_home_env))
+                    with self.assertRaises(review.ReviewError) as ctx_bin:
+                        review.run_review(
+                            review.ReviewRequest(
+                                proposal="No HOME fallback",
+                                cwd=work_dir,
+                                cache_dir=root / "direct-cache",
+                                reviewer="codex",
+                                host="agy",
+                            ),
+                            env=no_home_env,
+                        )
+                    self.assertIn("not found in PATH", str(ctx_bin.exception))
+
+                    with self.assertRaises(review.ReviewError) as ctx_tilde:
+                        review.run_review(
+                            review.ReviewRequest(
+                                proposal="Tilde without HOME",
+                                cwd="~/work",
+                                cache_dir=root / "direct-cache",
+                                reviewer="codex",
+                                host="agy",
+                            ),
+                            env=no_home_env,
+                        )
+                    self.assertIn("HOME", str(ctx_tilde.exception))
+
+    def test_xdg_workspace_hygiene_and_git_subprocess_env_isolation(self) -> None:
+        real_git = shutil.which("git")
+        assert real_git is not None
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_bin = _make_isolated_sys_bin(root / "sys_bin")
+            fake_home = root / "fake_home"
+            fake_home.mkdir()
+            custom_xdg = fake_home / "xdg-custom"
+            custom_xdg.mkdir()
+
+            # 1. XDG Workspace Hygiene under non-Git fake_home strictly honors injected XDG_CACHE_HOME & HOME
+            env_with_xdg = {
+                "PATH": str(sys_bin),
+                "HOME": str(fake_home),
+                "XDG_CACHE_HOME": str(custom_xdg),
+            }
+            ok_archive = review.ReviewArchive.open(fake_home, custom_xdg / "cross-ai-review", env=env_with_xdg)
+            self.assertIsNone(ok_archive.git_root)
+            ok_tilde_archive = review.ReviewArchive.open(fake_home, "~/xdg-custom/cross-ai-review", env=env_with_xdg)
+            self.assertEqual(ok_tilde_archive.root, (custom_xdg / "cross-ai-review").resolve())
+
+            with self.assertRaises(review.ReviewError) as ctx_default_blocked:
+                review.ReviewArchive.open(fake_home, fake_home / ".cache" / "cross-ai-review", env=env_with_xdg)
+            self.assertIn("outside XDG cache root", str(ctx_default_blocked.exception))
+
+            with self.assertRaises(review.ReviewError) as ctx_arb_blocked:
+                review.ReviewArchive.open(fake_home, fake_home / "arbitrary", env=env_with_xdg)
+            self.assertIn("outside XDG cache root", str(ctx_arb_blocked.exception))
+
+            # Tilde inside injected XDG_CACHE_HOME expands against injected HOME
+            env_tilde_xdg = {
+                "PATH": str(sys_bin),
+                "HOME": str(fake_home),
+                "XDG_CACHE_HOME": "~/xdg-tilde",
+            }
+            tilde_xdg_archive = review.ReviewArchive.open(
+                fake_home, fake_home / "xdg-tilde" / "cross-ai-review", env=env_tilde_xdg
+            )
+            self.assertIsNone(tilde_xdg_archive.git_root)
+
+            # Omitting XDG_CACHE_HOME falls back to injected HOME/.cache
+            env_home_only = {"PATH": str(sys_bin), "HOME": str(fake_home)}
+            default_xdg_archive = review.ReviewArchive.open(
+                fake_home, fake_home / ".cache" / "cross-ai-review", env=env_home_only
+            )
+            self.assertIsNone(default_xdg_archive.git_root)
+
+            # Omitting both XDG_CACHE_HOME and HOME fails closed inside non-Git cwd
+            env_no_xdg_no_home = {"PATH": str(sys_bin)}
+            with self.assertRaises(review.ReviewError) as ctx_no_xdg:
+                review.ReviewArchive.open(
+                    fake_home, fake_home / ".cache" / "cross-ai-review", env=env_no_xdg_no_home
+                )
+            self.assertIn("no XDG_CACHE_HOME or HOME", str(ctx_no_xdg.exception))
+
+            # 2. Git subprocess env isolation & missing PATH rejection (never falls back to os.defpath)
+            repo = root / "repo"
+            repo.mkdir()
+            self.assertEqual(_git(repo, "init").returncode, 0)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            self.assertEqual(_git(repo, "add", "app.py").returncode, 0)
+            self.assertEqual(_git(repo, "commit", "-m", "init").returncode, 0)
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+
+            shim_bin = root / "shim_bin"
+            shim_bin.mkdir()
+            _create_mock_bin(
+                shim_bin,
+                "codex",
+                f"""
+import json, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+_ = sys.stdin.read()
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
+print(json.dumps({{"type": "thread.started", "thread_id": "codex-git-env-sid"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat app.py"}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            git_env_log = root / "git_env.jsonl"
+            _create_mock_bin(
+                shim_bin,
+                "git",
+                f"""
+import json, os, sys
+with open({str(git_env_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(dict(os.environ)) + "\\n")
+os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            injected_git_env = {
+                "PATH": str(shim_bin),
+                "HOME": str(fake_home),
+                "CUSTOM_ENV_TAG": "explicit-only",
+            }
+            cache_git = root / "cache_git"
+            code_res = review.run_review(
+                review.ReviewRequest(
+                    proposal="Verify git subprocess env isolation.",
+                    cwd=repo,
+                    cache_dir=cache_git,
+                    reviewer="codex",
+                    host="agy",
+                    mode="code",
+                ),
+                env=injected_git_env,
+            )
+            self.assertEqual(code_res.exit_code, 0)
+            recorded_envs = [json.loads(line) for line in git_env_log.read_text(encoding="utf-8").splitlines()]
+            self.assertGreaterEqual(len(recorded_envs), 4)
+            expected_keys = set(injected_git_env.keys()) | {"GIT_OPTIONAL_LOCKS", "LC_ALL", "LANGUAGE"}
+            for seen_env in recorded_envs:
+                self.assertEqual(set(seen_env.keys()), expected_keys)
+                self.assertEqual(seen_env["CUSTOM_ENV_TAG"], "explicit-only")
+                self.assertEqual(seen_env["GIT_OPTIONAL_LOCKS"], "0")
+                self.assertEqual(seen_env["LC_ALL"], "C")
+                self.assertEqual(seen_env["LANGUAGE"], "C")
+
+            # Missing PATH in injected env must fail Git lookup instead of falling back to os.defpath
+            for missing_path_env in ({"HOME": str(fake_home)}, {"HOME": str(fake_home), "PATH": ""}):
+                with self.subTest(missing_path_env=missing_path_env):
+                    with self.assertRaises(review.ReviewError) as ctx_git_missing:
+                        review.collect_git_snapshot(repo, env=missing_path_env)
+                    self.assertIn("Failed to run Git", str(ctx_git_missing.exception))
+
+            # 3. Injected GIT_CEILING_DIRECTORIES governs ancestor .git inspection & discovery
+            parent_repo = root / "ceiling_parent"
+            sub_work = parent_repo / "sub" / "work"
+            sub_work.mkdir(parents=True)
+            broken_target = root / "missing_git_target"
+            os.symlink(broken_target, parent_repo / ".git")
+
+            ceiling_env = {
+                "PATH": str(sys_bin),
+                "HOME": str(fake_home),
+                "GIT_CEILING_DIRECTORIES": str(parent_repo / "sub"),
+            }
+            snap_ceiled, cov_ceiled = review.collect_git_snapshot(sub_work, env=ceiling_env)
+            self.assertEqual(cov_ceiled, {"is_git_repo": False})
+            self.assertIn("not inside a Git work tree", snap_ceiled)
+
+            no_ceiling_env = {"PATH": str(sys_bin), "HOME": str(fake_home)}
+            with self.assertRaises(review.ReviewError) as ctx_broken_git:
+                review.collect_git_snapshot(sub_work, env=no_ceiling_env)
+            self.assertIn("Broken or inaccessible Git metadata symlink", str(ctx_broken_git.exception))
+
+    def test_zero_leakage_under_poisoned_ambient_process_environment(self) -> None:
+        real_git = shutil.which("git")
+        assert real_git is not None
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_bin = _make_isolated_sys_bin(root / "sys_bin")
+
+            # Poisoned ambient environment with hostile binaries, paths, git overrides, and sentinel
+            poison_home = root / "poison_home"
+            poison_bin = root / "poison_bin"
+            poison_xdg = root / "poison_xdg"
+            poison_cache = root / "poison_cache"
+            poison_marker = root / "poison_triggered.log"
+            for d in (poison_home, poison_bin, poison_xdg, poison_cache):
+                d.mkdir(parents=True)
+
+            poison_nvm_bin = poison_home / ".nvm" / "versions" / "node" / "v99.0.0" / "bin"
+            poison_nvm_bin.mkdir(parents=True)
+            poison_local_bin = poison_home / ".local" / "bin"
+            poison_local_bin.mkdir(parents=True)
+            for target_dir, name in (
+                (poison_nvm_bin, "codex"),
+                (poison_local_bin, "claude"),
+                (poison_local_bin, "agy"),
+                (poison_bin, "codex"),
+                (poison_bin, "claude"),
+                (poison_bin, "agy"),
+                (poison_bin, "git"),
+            ):
+                _create_mock_bin(
+                    target_dir,
+                    name,
+                    f"""
+import sys
+with open({str(poison_marker)!r}, "a", encoding="utf-8") as fh:
+    fh.write(f"POISONED:{{sys.argv[0]}}\\n")
+sys.stderr.write("Poisoned binary executed\\n")
+sys.exit(97)
+""",
+                )
+
+            # Clean injected environment
+            clean_home = root / "clean_home"
+            clean_home.mkdir()
+            clean_repo = clean_home / "repo"
+            clean_repo.mkdir()
+            self.assertEqual(_git(clean_repo, "init").returncode, 0)
+            (clean_repo / "mod.py").write_text("v = 1\n", encoding="utf-8")
+            self.assertEqual(_git(clean_repo, "add", "mod.py").returncode, 0)
+            self.assertEqual(_git(clean_repo, "commit", "-m", "init").returncode, 0)
+            (clean_repo / "mod.py").write_text("v = 2\n", encoding="utf-8")
+
+            clean_nvm_bin = clean_home / ".nvm" / "versions" / "node" / "v22.14.0" / "bin"
+            clean_nvm_bin.mkdir(parents=True)
+            clean_local_bin = clean_home / ".local" / "bin"
+            clean_local_bin.mkdir(parents=True)
+            clean_git_bin = root / "clean_git_bin"
+            clean_git_bin.mkdir()
+
+            observed_env_log = root / "observed_clean_envs.jsonl"
+            _create_mock_bin(
+                clean_nvm_bin,
+                "codex",
+                f"""
+import json, os, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+_ = sys.stdin.read()
+with open({str(observed_env_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "codex", "env": dict(os.environ)}}) + "\\n")
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
+print(json.dumps({{"type": "thread.started", "thread_id": "clean-codex-sid"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat mod.py"}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            _create_mock_bin(
+                clean_local_bin,
+                "claude",
+                f"""
+import json, os, sys
+if "--version" in sys.argv:
+    print("2.1.335")
+    sys.exit(0)
+_ = sys.stdin.read()
+with open({str(observed_env_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "claude", "env": dict(os.environ)}}) + "\\n")
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "clean-claude-sid", "result": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            _create_mock_bin(
+                clean_git_bin,
+                "git",
+                f"""
+import json, os, sys
+with open({str(observed_env_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "git", "env": dict(os.environ)}}) + "\\n")
+os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+""",
+                shebang=f"#!{sys.executable}",
+            )
+
+            poisoned_ambient_env = {
+                "PATH": f"{poison_bin}:{sys_bin}",
+                "HOME": str(poison_home),
+                "XDG_CACHE_HOME": str(poison_xdg),
+                "CROSS_AI_REVIEW_CACHE_DIR": str(poison_cache),
+                "GIT_DIR": "/nonexistent/poison_git_dir",
+                "GIT_CEILING_DIRECTORIES": "/",
+                "ANTIGRAVITY_AGENT": "1",
+                "CODEX_THREAD_ID": "poison-codex",
+                "CLAUDECODE": "1",
+                "CLAUDE_CODE_ENTRYPOINT": "poison",
+                "CROSS_AI_REVIEW_HOST": "codex",
+                "HOST_LEAK_SENTINEL": "poison-value",
+            }
+            clean_xdg_dir = clean_home / "xdg-ok"
+            clean_xdg_dir.mkdir()
+
+            child_script = """
+import importlib.util, json, sys
+review_py, clean_home, clean_git_bin, clean_xdg_dir = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("cross_ai_review", review_py)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["cross_ai_review"] = mod
+spec.loader.exec_module(mod)
+
+clean_env = {
+    "PATH": clean_git_bin,
+    "HOME": clean_home,
+    "XDG_CACHE_HOME": clean_xdg_dir,
+}
+
+res1 = mod.run_review(
+    mod.ReviewRequest(
+        proposal="Check full env isolation under poisoned process env.",
+        cwd="~/repo",
+        cache_dir=None,
+        reviewer="codex,claude",
+        host="agy",
+        mode="code",
+    ),
+    env=clean_env,
+)
+assert res1.exit_code == 0, res1
+assert res1.host == "agy"
+
+res2 = mod.run_review(
+    mod.ReviewRequest(
+        proposal="Check non-Git XDG hygiene under poisoned process env.",
+        cwd=clean_home,
+        cache_dir="~/xdg-ok/archive",
+        reviewer="claude",
+        host="agy",
+    ),
+    env=clean_env,
+)
+assert res2.exit_code == 0, res2
+
+probe = mod.probe_reviewers("~/.cache/cross-ai-review", env=clean_env)
+print(json.dumps({
+    "res1_archive_dir": str(res1.archive_dir),
+    "res2_archive_dir": str(res2.archive_dir),
+    "probe_cache_dir": str(probe.cache_dir),
+    "probe_names": {r.name: r.binary_path for r in probe.reviewers},
+}))
+"""
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    child_script,
+                    str(REVIEW_PY),
+                    str(clean_home),
+                    str(clean_git_bin),
+                    str(clean_xdg_dir),
+                ],
+                env=poisoned_ambient_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(poison_marker.exists(), "Poisoned ambient binary/HOME/PATH leaked into run_review!")
+            self.assertEqual(list(poison_cache.iterdir()), [])
+            self.assertEqual(list(poison_xdg.iterdir()), [])
+
+            summary = json.loads(proc.stdout)
+            self.assertEqual(
+                Path(summary["res1_archive_dir"]).parent.parent,
+                (clean_home / ".cache" / "cross-ai-review").resolve(),
+            )
+            self.assertEqual(
+                Path(summary["res2_archive_dir"]).parent.parent,
+                (clean_xdg_dir / "archive").resolve(),
+            )
+            self.assertEqual(summary["probe_cache_dir"], str((clean_home / ".cache" / "cross-ai-review").resolve()))
+            self.assertEqual(summary["probe_names"]["codex"], str((clean_nvm_bin / "codex").resolve()))
+            self.assertEqual(summary["probe_names"]["claude"], str((clean_local_bin / "claude").resolve()))
+            self.assertIsNone(summary["probe_names"]["agy"])
+
+            logged_entries = [json.loads(line) for line in observed_env_log.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(e["tool"] == "codex" for e in logged_entries))
+            self.assertTrue(any(e["tool"] == "claude" for e in logged_entries))
+            self.assertTrue(any(e["tool"] == "git" for e in logged_entries))
+            for entry in logged_entries:
+                seen_env = entry["env"]
+                self.assertNotIn("HOST_LEAK_SENTINEL", seen_env)
+                self.assertNotIn("GIT_DIR", seen_env)
+                self.assertNotIn("GIT_CEILING_DIRECTORIES", seen_env)
+                self.assertNotIn("ANTIGRAVITY_AGENT", seen_env)
+                self.assertNotIn("CODEX_THREAD_ID", seen_env)
+                self.assertNotIn("CLAUDECODE", seen_env)
+                self.assertEqual(seen_env["HOME"], str(clean_home))
+                self.assertEqual(seen_env["XDG_CACHE_HOME"], str(clean_xdg_dir))
+
+
+@contextmanager
+def _open_fifo_rw(path: Path) -> Iterator[int]:
+    """Open a FIFO read-write non-blocking and guarantee closing it on exit."""
+    fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _wait_fifo_line(fifo_fd: int, *, timeout: float = 5.0) -> str:
+    """Read a non-empty line from an O_RDWR | O_NONBLOCK FIFO within timeout."""
+    deadline = time.monotonic() + timeout
+    buf = bytearray()
+    while time.monotonic() < deadline:
+        remaining = max(0.01, min(0.1, deadline - time.monotonic()))
+        readable, _, _ = select.select([fifo_fd], [], [], remaining)
+        if readable:
+            try:
+                chunk = os.read(fifo_fd, 4096)
+            except BlockingIOError:
+                chunk = b""
+            if chunk:
+                buf.extend(chunk)
+                if b"\n" in buf:
+                    return buf.decode("utf-8", errors="replace").splitlines()[0]
+    if buf:
+        return buf.decode("utf-8", errors="replace").strip()
+    raise AssertionError(f"Timed out after {timeout}s waiting for FIFO readiness")
+
+
+def _assert_pid_dead(pid: int, *, timeout: float = 2.0) -> None:
+    """Poll briefly for kernel reaping before asserting ProcessLookupError."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.02)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError(f"Process {pid} is still alive")
+
+
+def _kill_pids_quiet(pids: Iterable[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+class RunReviewMatrixIntegrationTests(unittest.TestCase):
+    def test_per_reviewer_fake_executable_integration_and_env_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_bin = _make_isolated_sys_bin(root / "sys_bin")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fake_home = root / "home"
+            fake_home.mkdir()
+            cwd = root / "work"
+            cwd.mkdir()
+            cache = root / "cache"
+            invocations_log = root / "invocations.jsonl"
+
+            _create_mock_bin(
+                bin_dir,
+                "codex",
+                f"""
+import json, os, sys
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+stdin_data = sys.stdin.read()
+with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"reviewer": "codex", "argv": sys.argv, "stdin": stdin_data, "env": dict(os.environ)}}) + "\\n")
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
+print(json.dumps({{"type": "thread.started", "thread_id": "codex-int-sid"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat a.py"}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            _create_mock_bin(
+                bin_dir,
+                "claude",
+                f"""
+import json, os, sys
+if "--version" in sys.argv:
+    print("2.1.335")
+    sys.exit(0)
+stdin_data = sys.stdin.read()
+with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"reviewer": "claude", "argv": sys.argv, "stdin": stdin_data, "env": dict(os.environ)}}) + "\\n")
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "claude-int-sid", "result": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            _create_mock_bin(
+                bin_dir,
+                "agy",
+                f"""
+import json, os, sys
+if "--version" in sys.argv:
+    print("1.6.3")
+    sys.exit(0)
+stdin_data = sys.stdin.read()
+with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"reviewer": "agy", "argv": sys.argv, "stdin": stdin_data, "env": dict(os.environ)}}) + "\\n")
+print(json.dumps({{
+    "status": "SUCCESS", "conversation_id": "agy-int-sid",
+    "response": {VALID_FIVE_SECTION_REVIEW!r}
+}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+
+            rich_env = {
+                "PATH": f"{bin_dir}:{sys_bin}",
+                "HOME": str(fake_home),
+                "LC_CTYPE": "C.UTF-8",
+                "ANTIGRAVITY_AGENT": "1",
+                "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9999",
+                "CODEX_THREAD_ID": "t-rich-1",
+                "CODEX_CI": "1",
+                "CLAUDECODE": "1",
+                "CLAUDE_CODE_ENTRYPOINT": "cli",
+                "HTTPS_PROXY": "http://127.0.0.1:7890",
+            }
+            expected_path_prefix = f"{bin_dir.resolve()}:"
+
+            # 1. Codex fake-executable integration & env filtering
+            res_codex = review.run_review(
+                review.ReviewRequest(
+                    proposal="Codex integration check.",
+                    cwd=cwd,
+                    cache_dir=cache,
+                    reviewer="codex",
+                    host="agy",
+                ),
+                env=rich_env,
+            )
+            self.assertEqual(res_codex.exit_code, 0)
+            codex_out = res_codex.outcomes[0]
+            self.assertEqual(codex_out.name, "codex")
+            self.assertEqual(codex_out.payload_file, "payload.md")
+            self.assertEqual(codex_out.repo_verification, "observed_tool_read")
+            self.assertEqual(codex_out.session_id, "codex-int-sid")
+            codex_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(codex_inv["reviewer"], "codex")
+            self.assertIn("-s", codex_inv["argv"])
+            self.assertEqual(codex_inv["argv"][codex_inv["argv"].index("-s") + 1], "read-only")
+            self.assertIn("--skip-git-repo-check", codex_inv["argv"])
+            self.assertIn("--ignore-rules", codex_inv["argv"])
+            self.assertEqual(codex_inv["stdin"], (res_codex.archive_dir / "payload.md").read_text(encoding="utf-8"))
+            self.assertTrue(codex_inv["env"]["PATH"].startswith(expected_path_prefix))
+            self.assertEqual(
+                set(codex_inv["env"].keys()),
+                set(rich_env.keys()) - {"ANTIGRAVITY_AGENT", "ANTIGRAVITY_LS_ADDRESS", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"},
+            )
+            self.assertEqual(codex_inv["env"]["CODEX_THREAD_ID"], "t-rich-1")
+            self.assertEqual(codex_inv["env"]["CODEX_CI"], "1")
+            self.assertEqual(codex_inv["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+            # 2. Claude fake-executable integration (default & isolated + allow_self) & env filtering
+            res_claude = review.run_review(
+                review.ReviewRequest(
+                    proposal="Claude default integration check.",
+                    cwd=cwd,
+                    cache_dir=cache,
+                    reviewer="claude",
+                    host="agy",
+                ),
+                env=rich_env,
+            )
+            self.assertEqual(res_claude.exit_code, 0)
+            claude_out = res_claude.outcomes[0]
+            self.assertEqual(claude_out.name, "claude")
+            self.assertEqual(claude_out.payload_file, "payload.md")
+            self.assertEqual(claude_out.session_id, "claude-int-sid")
+            claude_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(claude_inv["reviewer"], "claude")
+            self.assertIn("--setting-sources", claude_inv["argv"])
+            self.assertNotIn("--restricted", claude_inv["argv"])
+            self.assertIn("--permission-mode", claude_inv["argv"])
+            self.assertEqual(claude_inv["argv"][claude_inv["argv"].index("--permission-mode") + 1], "plan")
+            self.assertEqual(claude_inv["stdin"], (res_claude.archive_dir / "payload.md").read_text(encoding="utf-8"))
+            self.assertTrue(claude_inv["env"]["PATH"].startswith(expected_path_prefix))
+            self.assertEqual(
+                set(claude_inv["env"].keys()),
+                set(rich_env.keys()) - {"ANTIGRAVITY_AGENT", "ANTIGRAVITY_LS_ADDRESS", "CODEX_THREAD_ID", "CODEX_CI", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"},
+            )
+            self.assertEqual(claude_inv["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+            res_claude_iso = review.run_review(
+                review.ReviewRequest(
+                    proposal="Claude isolated self-review check.",
+                    cwd=cwd,
+                    cache_dir=cache,
+                    reviewer="claude",
+                    host="claude",
+                    allow_self=True,
+                    isolated=True,
+                ),
+                env=rich_env,
+            )
+            self.assertEqual(res_claude_iso.exit_code, 0)
+            self.assertTrue(res_claude_iso.isolated)
+            claude_iso_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertIn("--restricted", claude_iso_inv["argv"])
+            self.assertNotIn("--setting-sources", claude_iso_inv["argv"])
+            self.assertNotIn("CLAUDECODE", claude_iso_inv["env"])
+            self.assertNotIn("CLAUDE_CODE_ENTRYPOINT", claude_iso_inv["env"])
+
+            # 3. Agy fake-executable integration & env filtering
+            res_agy = review.run_review(
+                review.ReviewRequest(
+                    proposal="Agy integration check.",
+                    cwd=cwd,
+                    cache_dir=cache,
+                    reviewer="agy",
+                    host="codex",
+                ),
+                env=rich_env,
+            )
+            self.assertEqual(res_agy.exit_code, 0)
+            agy_out = res_agy.outcomes[0]
+            self.assertEqual(agy_out.name, "agy")
+            self.assertEqual(agy_out.payload_file, "payload-agy.md")
+            self.assertEqual(agy_out.session_id, "agy-int-sid")
+            agy_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(agy_inv["reviewer"], "agy")
+            self.assertEqual(agy_inv["stdin"], "")
+            self.assertIn("--mode", agy_inv["argv"])
+            self.assertEqual(agy_inv["argv"][agy_inv["argv"].index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", agy_inv["argv"])
+            self.assertEqual(agy_inv["argv"][agy_inv["argv"].index("--settings") + 1], '{"permissions":{"deny":["command"]}}')
+            common_payload = (res_agy.archive_dir / "payload.md").read_text(encoding="utf-8")
+            agy_payload = (res_agy.archive_dir / "payload-agy.md").read_text(encoding="utf-8")
+            self.assertFalse(common_payload.startswith(review.AGY_HEADLESS_TOOL_NOTE))
+            self.assertEqual(agy_payload, review.AGY_HEADLESS_TOOL_NOTE + common_payload)
+            self.assertEqual(agy_inv["argv"][agy_inv["argv"].index("-p") + 1], agy_payload)
+            self.assertTrue(agy_inv["env"]["PATH"].startswith(expected_path_prefix))
+            self.assertEqual(
+                set(agy_inv["env"].keys()),
+                set(rich_env.keys()) - {"CODEX_THREAD_ID", "CODEX_CI", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"},
+            )
+            self.assertEqual(agy_inv["env"]["ANTIGRAVITY_AGENT"], "1")
+            self.assertEqual(agy_inv["env"]["ANTIGRAVITY_LS_ADDRESS"], "127.0.0.1:9999")
+            self.assertEqual(agy_inv["env"]["HTTPS_PROXY"], "http://127.0.0.1:7890")
+
+    def test_parallel_reviewers_receive_full_independent_stdin_and_handle_partial_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_bin = _make_isolated_sys_bin(root / "sys_bin")
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cwd = root / "work"
+            cwd.mkdir()
+            cache = root / "cache"
+            env = _clean_host_env(bin_dir, home_dir=root, system_path=str(sys_bin))
+
+            # 1. Parallel independent >150 KiB stdin delivery to codex & claude
+            _create_mock_bin(
+                bin_dir,
+                "codex",
+                f"""
+import hashlib, json, sys, time
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+data = sys.stdin.buffer.read()
+time.sleep(0.05)
+digest = hashlib.sha256(data).hexdigest()
+out_idx = sys.argv.index("-o") + 1
+open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r} + f"\\nLEN={{len(data)}} SHA={{digest}}\\n")
+print(json.dumps({{"type": "thread.started", "thread_id": "t-par-1"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat a.py"}}}}))
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+            _create_mock_bin(
+                bin_dir,
+                "claude",
+                f"""
+import hashlib, json, sys, time
+if "--version" in sys.argv:
+    print("2.1.335")
+    sys.exit(0)
+time.sleep(0.02)
+data = sys.stdin.buffer.read()
+digest = hashlib.sha256(data).hexdigest()
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "c-par-1",
+    "result": {VALID_FIVE_SECTION_REVIEW!r} + f"\\nLEN={{len(data)}} SHA={{digest}}\\n"
+}}))
+""",
+                shebang=f"#!{sys.executable}",
+            )
+
+            big_proposal = "Line of technical proposal.\n" * 6000
+            par_res = review.run_review(
+                review.ReviewRequest(
+                    proposal=big_proposal,
+                    cwd=cwd,
+                    cache_dir=cache,
+                    reviewer="codex,claude",
+                    host="agy",
+                ),
+                env=env,
+            )
+            self.assertEqual(par_res.exit_code, 0)
+            payload_bytes = (par_res.archive_dir / "payload.md").read_bytes()
+            expected_sig = f"LEN={len(payload_bytes)} SHA={hashlib.sha256(payload_bytes).hexdigest()}"
+            self.assertIn(expected_sig, par_res.responses["codex"])
+            self.assertIn(expected_sig, par_res.responses["claude"])
+
+            # 2. Parallel timeout pgid cleanup + partial failure exit code 2 (synchronized via FIFOs)
+            started_fifo = root / "started.fifo"
+            gc_ready_fifo = root / "gc_ready.fifo"
+            os.mkfifo(started_fifo)
+            os.mkfifo(gc_ready_fifo)
+
+            _create_mock_bin(
+                bin_dir,
+                "codex",
+                f"""
+import json, os, subprocess, sys, time
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0")
+    sys.exit(0)
+_ = sys.stdin.read()
+gc_code = (
+    "import sys, time; "
+    "fh = open(sys.argv[1], 'w', encoding='utf-8'); fh.write('OK\\\\n'); fh.close(); "
+    "time.sleep(60)"
+)
+gc = subprocess.Popen([sys.executable, "-c", gc_code, {str(gc_ready_fifo)!r}])
+with open({str(gc_ready_fifo)!r}, "r", encoding="utf-8") as gfh:
+    _ = gfh.read()
+with open({str(started_fifo)!r}, "w", encoding="utf-8") as sfh:
+    sfh.write(json.dumps({{"child_pid": os.getpid(), "grandchild_pid": gc.pid}}) + "\\n")
+    sfh.flush()
+time.sleep(60)
+""",
+                shebang=f"#!{sys.executable}",
+            )
+
+            pids: list[int] = []
+            with ExitStack() as stack:
+                started_fd = stack.enter_context(_open_fifo_rw(started_fifo))
+                stack.callback(_kill_pids_quiet, pids)
+
+                timeout_res = review.run_review(
+                    review.ReviewRequest(
+                        proposal="Parallel timeout partial failure check.",
+                        cwd=cwd,
+                        cache_dir=cache,
+                        reviewer="codex,claude",
+                        host="agy",
+                        timeout=1,
+                    ),
+                    env=env,
+                )
+                ready_data = json.loads(_wait_fifo_line(started_fd, timeout=2.0))
+                pids.extend([int(ready_data["child_pid"]), int(ready_data["grandchild_pid"])])
+
+            self.assertEqual(timeout_res.exit_code, 2)
+            by_name = {o.name: o for o in timeout_res.outcomes}
+            self.assertEqual(by_name["codex"].status, "error")
+            self.assertEqual(by_name["codex"].exit_code, 124)
+            self.assertFalse(by_name["codex"].resumable)
+            self.assertIn("timed out after 1s", by_name["codex"].error or "")
+            self.assertEqual(by_name["claude"].status, "ok")
+            self.assertTrue(by_name["claude"].resumable)
+            self.assertEqual(os.readlink(cache / "latest"), os.path.join("runs", timeout_res.run_id))
+            _assert_pid_dead(int(ready_data["child_pid"]))
+            _assert_pid_dead(int(ready_data["grandchild_pid"]))
+
+
+
