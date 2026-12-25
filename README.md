@@ -9,7 +9,7 @@ Portable **Linux/POSIX** cross-agent Skill and zero-dependency Python 3.11+ CLI 
   - `agy` → `codex`, `claude` → `codex`, `codex` → `claude` (`agy` is explicit-only via `--reviewer agy`).
   - `--reviewer auto` requires a matching CLI version attestation in `~/.cache/cross-ai-review/verified_backends.json` written by `tests/smoke_test.py`.
 - **4-State Result Validation**: Separates `execution_ok`, `review_valid` (`valid` | `suspect` | `invalid`), `repo_verification` (`observed_tool_read` | `unverified`), and `resumable`.
-- **Hardened `code` Mode Git Collector**: Neutralizes `core.fsmonitor`, `diff.external`, `textconv`, and `.gitattributes` `filter.*.(clean|process|smudge|required)` drivers, runs with `GIT_OPTIONAL_LOCKS=0`, surfaces untracked files and submodules, and truncates safely on UTF-8 boundaries at 64 KiB.
+- **Hardened `code` Mode Git Collector**: Neutralizes `core.fsmonitor`, `diff.external`, `textconv`, and `.gitattributes` `filter.*.(clean|process|smudge|required)` drivers, runs with `GIT_OPTIONAL_LOCKS=0`, fails fast on operational Git errors while distinguishing genuine non-Git directories and unborn `HEAD` repositories, surfaces untracked files and submodules, and truncates safely on UTF-8 boundaries at 64 KiB (memory caveat: raw `git diff` stdout is buffered in memory before truncation; streaming capture is deferred).
 - **Archive-Validated `--resume`**: Supports `latest` or `<run_id>`, locking concurrent resumptions per session and validating `cwd`, `mode`, Codex `profile`, and Claude `--isolated` consistency.
 
 ## Platform Requirements

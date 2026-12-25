@@ -53,7 +53,20 @@ AGY_HEADLESS_TOOL_NOTE = (
     "Inspect referenced files directly via read_file only; never call run_command or exit_plan_mode, "
     "and return your review directly as text.\n\n"
 )
+# Full-capture memory caveat: `collect_git_snapshot` buffers raw `git diff` stdout in memory via
+# `subprocess.run(..., capture_output=True)` before truncating at 64 KiB UTF-8 (streaming deferred).
 GIT_DIFF_MAX_BYTES = 65536
+GIT_DISCOVERY_TIMEOUT_SEC: float = 10.0
+GIT_SNAPSHOT_TIMEOUT_SEC: float = 30.0
+_GIT_BASE_OVERRIDES: tuple[str, ...] = (
+    "-c",
+    "core.fsmonitor=",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "diff.external=",
+)
+_GIT_HEAD_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\Z")
 DEFAULT_TIMEOUT_SEC = 600
 HEARTBEAT_INTERVAL_SEC = 30.0
 
@@ -307,45 +320,323 @@ def _truncate_utf8_lines(text: str, max_bytes: int) -> tuple[str, bool]:
     return kept.decode("utf-8", errors="replace"), True
 
 
+_NON_GIT_STDERR_PREFIXES: tuple[str, ...] = (
+    "fatal: not a git repository (or any of the parent directories):",
+    "fatal: not a git repository (or any parent up to mount point ",
+)
+
+
+def _is_genuine_non_git_error(returncode: int, stderr_text: str) -> bool:
+    """Return True only when git rev-parse failed strictly because cwd is outside any Git repo."""
+    if returncode != 128:
+        return False
+    lines = [line.strip() for line in stderr_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if any(line.lower().startswith("error:") for line in lines):
+        return False
+    fatal_lines = [line for line in lines if line.lower().startswith("fatal:")]
+    if len(fatal_lines) != 1:
+        return False
+    return fatal_lines[0].lower().startswith(_NON_GIT_STDERR_PREFIXES)
+
+
+def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
+    """Fail fast if an ancestor .git entry exists but is unreadable, unsearchable, or corrupt."""
+    if os.environ.get("GIT_DIR"):
+        return
+    across_fs = os.environ.get("GIT_DISCOVERY_ACROSS_FILESYSTEM", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    ceilings_raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    ceilings = {
+        Path(os.path.realpath(entry))
+        for entry in ceilings_raw.split(os.pathsep)
+        if entry and os.path.isabs(entry)
+    }
+    try:
+        cwd_dev = os.stat(resolved_cwd).st_dev
+    except OSError as exc:
+        raise ReviewError(f"Failed to stat working directory {resolved_cwd}: {exc}") from exc
+
+    cur = resolved_cwd
+    while True:
+        if cur != resolved_cwd and cur in ceilings:
+            break
+        if not across_fs:
+            try:
+                if os.stat(cur).st_dev != cwd_dev:
+                    break
+            except OSError as exc:
+                raise ReviewError(f"Failed to stat ancestor directory {cur}: {exc}") from exc
+
+        dot_git = cur / ".git"
+        try:
+            l_st = os.lstat(dot_git)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ReviewError(f"Failed to inspect Git metadata at {dot_git}: {exc}") from exc
+        else:
+            if stat.S_ISLNK(l_st.st_mode):
+                try:
+                    target_st = os.stat(dot_git)
+                except OSError as exc:
+                    raise ReviewError(f"Broken or inaccessible Git metadata symlink at {dot_git}: {exc}") from exc
+            else:
+                target_st = l_st
+
+            if stat.S_ISDIR(target_st.st_mode):
+                if not os.access(dot_git, os.R_OK | os.X_OK):
+                    raise ReviewError(f"Inaccessible Git metadata directory: {dot_git}")
+                head_path = dot_git / "HEAD"
+                head_missing = False
+                try:
+                    os.lstat(head_path)
+                except FileNotFoundError:
+                    head_missing = True
+                except OSError as exc:
+                    raise ReviewError(f"Failed to inspect Git HEAD at {head_path}: {exc}") from exc
+                else:
+                    try:
+                        head_st = os.stat(head_path)
+                    except OSError as exc:
+                        raise ReviewError(f"Broken or inaccessible Git HEAD at {head_path}: {exc}") from exc
+                    if not stat.S_ISREG(head_st.st_mode):
+                        raise ReviewError(f"Invalid non-regular Git HEAD entry: {head_path}")
+                    if not os.access(head_path, os.R_OK):
+                        raise ReviewError(f"Unreadable Git HEAD file: {head_path}")
+                    try:
+                        head_fd = os.open(head_path, os.O_RDONLY | os.O_NONBLOCK)
+                    except OSError as exc:
+                        raise ReviewError(f"Failed to open Git HEAD at {head_path}: {exc}") from exc
+                    try:
+                        if not stat.S_ISREG(os.fstat(head_fd).st_mode):
+                            raise ReviewError(f"Invalid non-regular Git HEAD entry: {head_path}")
+                        head_raw = os.read(head_fd, 512)
+                    except OSError as exc:
+                        raise ReviewError(f"Failed to read Git HEAD at {head_path}: {exc}") from exc
+                    finally:
+                        os.close(head_fd)
+                    head_text = head_raw.decode("utf-8", errors="replace").strip()
+                    if not (
+                        (head_text.startswith("ref:") and bool(head_text[4:].strip()))
+                        or _GIT_HEAD_SHA_RE.fullmatch(head_text)
+                    ):
+                        raise ReviewError(f"Corrupt or empty Git HEAD file: {head_path}")
+
+                has_objects_dir = False
+                has_refs_dir = False
+                for sub_name in ("objects", "refs"):
+                    sub_path = dot_git / sub_name
+                    try:
+                        os.lstat(sub_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise ReviewError(f"Failed to inspect Git {sub_name} directory at {sub_path}: {exc}") from exc
+                    else:
+                        try:
+                            sub_st = os.stat(sub_path)
+                        except OSError as exc:
+                            raise ReviewError(f"Broken or inaccessible Git {sub_name} directory at {sub_path}: {exc}") from exc
+                        if stat.S_ISDIR(sub_st.st_mode):
+                            if not os.access(sub_path, os.X_OK):
+                                raise ReviewError(f"Unsearchable Git {sub_name} directory: {sub_path}")
+                            if sub_name == "objects":
+                                has_objects_dir = True
+                            elif sub_name == "refs":
+                                has_refs_dir = True
+
+                if head_missing and has_objects_dir and has_refs_dir:
+                    raise ReviewError(f"Corrupt Git repository (missing HEAD): {dot_git}")
+            elif stat.S_ISREG(target_st.st_mode) and not os.access(dot_git, os.R_OK):
+                raise ReviewError(f"Unreadable Git metadata file: {dot_git}")
+
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+
+
 def _run_git_raw(
     cwd: Path,
     args: list[str],
     config_overrides: list[str],
+    *,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    effective_timeout = GIT_SNAPSHOT_TIMEOUT_SEC if timeout is None else timeout
     cmd = ["git", "-C", str(cwd), *config_overrides, *args]
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=30,
-        stdin=subprocess.DEVNULL,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-        check=False,
+    op_label = " ".join(args[:2]) if args else "git"
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=effective_timeout,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANGUAGE": "C"},
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        err_detail = ""
+        if isinstance(exc.stderr, bytes):
+            err_detail = exc.stderr.decode("utf-8", errors="replace").strip()
+        elif isinstance(exc.stderr, str):
+            err_detail = exc.stderr.strip()
+        msg = f"Git {op_label} timed out after {effective_timeout}s in {cwd}"
+        if err_detail:
+            msg = f"{msg}: {err_detail}"
+        raise ReviewError(msg) from exc
+    except OSError as exc:
+        raise ReviewError(f"Failed to run Git {op_label} in {cwd}: {exc}") from exc
+
+
+def _run_git_checked(
+    cwd: Path,
+    args: list[str],
+    config_overrides: list[str],
+    *,
+    op_name: str,
+    timeout: float | None = None,
+) -> str:
+    proc = _run_git_raw(cwd, args, config_overrides, timeout=timeout)
+    if proc.returncode != 0:
+        err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ReviewError(
+            f"Git {op_name} failed in {cwd} (exit {proc.returncode}): {err_msg or 'unknown error'}"
+        )
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def _discover_git_root(
+    resolved_cwd: Path,
+    *,
+    timeout: float | None = None,
+) -> Path | None:
+    """Discover canonical Git top-level directory for resolved_cwd, failing fast on operational errors."""
+    effective_timeout = GIT_DISCOVERY_TIMEOUT_SEC if timeout is None else timeout
+    proc = _run_git_raw(
+        resolved_cwd,
+        ["rev-parse", "--show-toplevel"],
+        list(_GIT_BASE_OVERRIDES),
+        timeout=effective_timeout,
+    )
+    if proc.returncode == 0:
+        top = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
+        if not top:
+            raise ReviewError(f"Git root discovery returned empty output for {resolved_cwd}.")
+        return Path(os.path.realpath(top))
+
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+    if _is_genuine_non_git_error(proc.returncode, stderr_text):
+        _check_inaccessible_ancestor_git(resolved_cwd)
+        return None
+    raise ReviewError(
+        f"Git root discovery failed for {resolved_cwd} (exit {proc.returncode}): {stderr_text or 'unknown error'}"
     )
 
 
+_UNBORN_HEAD_STDERR = "fatal: needed a single revision"
+
+
+def _is_missing_head_revision_error(returncode: int, stderr_text: str) -> bool:
+    """Return True only when rev-parse --verify HEAD^{commit} failed strictly on a missing revision."""
+    if returncode != 128:
+        return False
+    lines = [line.strip() for line in stderr_text.split("\n") if line.strip()]
+    return len(lines) == 1 and lines[0].lower() == _UNBORN_HEAD_STDERR
+
+
+def _has_committed_head(
+    cwd: Path,
+    config_overrides: list[str],
+    *,
+    timeout: float | None = None,
+) -> bool:
+    """Return True if HEAD resolves to a commit, False only for a genuine unborn branch, else raise ReviewError."""
+    head_proc = _run_git_raw(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], config_overrides, timeout=timeout)
+    if head_proc.returncode == 0:
+        resolved_oid = head_proc.stdout.decode("utf-8", errors="replace").strip()
+        if not resolved_oid:
+            raise ReviewError(f"Git rev-parse --verify HEAD^{{commit}} returned empty output in {cwd}.")
+        return True
+
+    head_err = head_proc.stderr.decode("utf-8", errors="replace").strip()
+    if not _is_missing_head_revision_error(head_proc.returncode, head_err):
+        raise ReviewError(
+            f"Git rev-parse --verify HEAD^{{commit}} failed in {cwd} (exit {head_proc.returncode}): {head_err or 'unknown error'}"
+        )
+
+    sym_proc = _run_git_raw(cwd, ["symbolic-ref", "--quiet", "HEAD"], config_overrides, timeout=timeout)
+    sym_ref = sym_proc.stdout.decode("utf-8", errors="replace").strip()
+    sym_err = sym_proc.stderr.decode("utf-8", errors="replace").strip()
+    if sym_proc.returncode != 0 or not sym_ref.startswith("refs/"):
+        if sym_err:
+            detail = sym_err
+        elif sym_proc.returncode == 1:
+            detail = "HEAD is detached or not a symbolic ref"
+        else:
+            detail = f"unexpected symbolic-ref output {sym_ref!r} (exit {sym_proc.returncode})"
+        raise ReviewError(f"Git HEAD verification failed in {cwd}: {detail} (rev-parse stderr: {head_err})")
+
+    ref_proc = _run_git_raw(cwd, ["show-ref", "--verify", "--quiet", "--", sym_ref], config_overrides, timeout=timeout)
+    ref_out = ref_proc.stdout.decode("utf-8", errors="replace").strip()
+    ref_err = ref_proc.stderr.decode("utf-8", errors="replace").strip()
+    if ref_proc.returncode == 1 and not ref_out and not ref_err:
+        return False
+    if ref_proc.returncode == 0:
+        detail = f"symbolic branch ref {sym_ref!r} unexpectedly exists despite missing HEAD commit"
+    else:
+        detail = ref_err or f"git show-ref exited {ref_proc.returncode} for {sym_ref!r}"
+    raise ReviewError(f"Git HEAD verification failed in {cwd}: {detail}")
+
+
 def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
-    """Collect read-only status/diff snapshot while neutralizing external Git drivers/filters."""
-    base_overrides = ["-c", "core.fsmonitor=", "-c", "core.quotepath=false", "-c", "diff.external="]
-    inside_proc = _run_git_raw(cwd, ["rev-parse", "--is-inside-work-tree"], base_overrides)
-    if inside_proc.returncode != 0 or inside_proc.stdout.decode("utf-8", errors="replace").strip() != "true":
+    """Collect a read-only Git status/diff snapshot while neutralizing external drivers/filters.
+
+    Distinguishes genuine non-Git directories and genuine unborn ``HEAD`` repositories (collecting
+    staged/unstaged diffs) from operational Git failures (corrupt index, permission errors, dubious
+    ownership, timeouts, or corrupt/detached/dangling ``HEAD``), raising ``ReviewError`` rather
+    than falling back to ``(clean)`` or non-Git output.
+
+    Memory caveat: raw ``git diff`` stdout is captured in full in memory before applying the 64 KiB
+    (``GIT_DIFF_MAX_BYTES``) UTF-8 line/codepoint truncation cap; streaming capture is deferred.
+    """
+    cwd_raw = str(cwd)
+    cwd_expanded = os.path.expanduser(cwd_raw)
+    if not os.path.exists(cwd_expanded):
+        raise ReviewError(f"--cwd does not exist: {cwd_raw}")
+    if not os.path.isdir(cwd_expanded):
+        raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
+    resolved_cwd = Path(os.path.realpath(cwd_expanded))
+
+    base_overrides = list(_GIT_BASE_OVERRIDES)
+    git_root = _discover_git_root(resolved_cwd, timeout=GIT_SNAPSHOT_TIMEOUT_SEC)
+    if git_root is None:
         return (
             "[GIT CONTEXT]\nTarget cwd is not inside a Git work tree. Inspect files directly via read-only tools.\n",
             {"is_git_repo": False},
         )
 
     filter_proc = _run_git_raw(
-        cwd,
+        resolved_cwd,
         ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge|required)$"],
-        ["-c", "core.fsmonitor="],
+        base_overrides,
+        timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
     )
-    if filter_proc.returncode not in (0, 1):
-        err_msg = filter_proc.stderr.decode("utf-8", errors="replace").strip()
-        raise ReviewError(f"Failed to inspect Git filter config safely: {err_msg or f'exit {filter_proc.returncode}'}")
+    filter_err = filter_proc.stderr.decode("utf-8", errors="replace").strip()
+    if not (filter_proc.returncode == 0 or (filter_proc.returncode == 1 and not filter_err)):
+        raise ReviewError(
+            f"Failed to inspect Git filter config safely (exit {filter_proc.returncode}): {filter_err or 'unknown error'}"
+        )
 
     discovered_keys = sorted(
         {
             line.strip()
-            for line in filter_proc.stdout.decode("utf-8", errors="replace").splitlines()
+            for line in filter_proc.stdout.decode("utf-8", errors="replace").split("\n")
             if line.strip()
         }
     )
@@ -358,41 +649,76 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
 
     full_overrides = [*base_overrides, *filter_overrides]
 
-    status_proc = _run_git_raw(cwd, ["status", "--porcelain=v1", "-uall"], full_overrides)
-    status_text = status_proc.stdout.decode("utf-8", errors="replace")
-    untracked_files = [line[3:] for line in status_text.splitlines() if line.startswith("?? ")]
+    status_text = _run_git_checked(
+        resolved_cwd,
+        ["status", "--porcelain=v1", "-uall"],
+        full_overrides,
+        op_name="status",
+        timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
+    )
+    untracked_files = [line[3:] for line in status_text.split("\n") if line.startswith("?? ")]
 
-    stage_proc = _run_git_raw(cwd, ["ls-files", "--stage"], full_overrides)
+    stage_text = _run_git_checked(
+        resolved_cwd,
+        ["ls-files", "--stage"],
+        full_overrides,
+        op_name="ls-files --stage",
+        timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
+    )
     submodule_paths = [
         line.split("\t", 1)[1]
-        for line in stage_proc.stdout.decode("utf-8", errors="replace").splitlines()
+        for line in stage_text.split("\n")
         if line.startswith("160000 ") and "\t" in line
     ]
 
-    head_proc = _run_git_raw(cwd, ["rev-parse", "--verify", "HEAD"], full_overrides)
+    has_head = _has_committed_head(resolved_cwd, full_overrides, timeout=GIT_SNAPSHOT_TIMEOUT_SEC)
     diff_flags = ["--no-ext-diff", "--no-textconv", "--no-color"]
-    if head_proc.returncode == 0:
-        stat_proc = _run_git_raw(cwd, ["diff", *diff_flags, "--stat", "HEAD"], full_overrides)
-        diff_proc = _run_git_raw(cwd, ["diff", *diff_flags, "HEAD"], full_overrides)
-        stat_text = stat_proc.stdout.decode("utf-8", errors="replace")
-        diff_text = diff_proc.stdout.decode("utf-8", errors="replace")
+    if has_head:
+        stat_text = _run_git_checked(
+            resolved_cwd,
+            ["diff", *diff_flags, "--stat", "HEAD"],
+            full_overrides,
+            op_name="diff --stat HEAD",
+            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
+        )
+        diff_text = _run_git_checked(
+            resolved_cwd,
+            ["diff", *diff_flags, "HEAD"],
+            full_overrides,
+            op_name="diff HEAD",
+            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
+        )
     else:
-        stat_staged = _run_git_raw(cwd, ["diff", "--cached", *diff_flags, "--stat"], full_overrides)
-        stat_work = _run_git_raw(cwd, ["diff", *diff_flags, "--stat"], full_overrides)
-        diff_staged = _run_git_raw(cwd, ["diff", "--cached", *diff_flags], full_overrides)
-        diff_work = _run_git_raw(cwd, ["diff", *diff_flags], full_overrides)
-        stat_text = (
-            "[staged]\n"
-            + stat_staged.stdout.decode("utf-8", errors="replace")
-            + "\n[unstaged]\n"
-            + stat_work.stdout.decode("utf-8", errors="replace")
+        stat_staged = _run_git_checked(
+            resolved_cwd,
+            ["diff", "--cached", *diff_flags, "--stat"],
+            full_overrides,
+            op_name="diff --cached --stat",
+            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
         )
-        diff_text = (
-            "[staged]\n"
-            + diff_staged.stdout.decode("utf-8", errors="replace")
-            + "\n[unstaged]\n"
-            + diff_work.stdout.decode("utf-8", errors="replace")
+        stat_work = _run_git_checked(
+            resolved_cwd,
+            ["diff", *diff_flags, "--stat"],
+            full_overrides,
+            op_name="diff --stat",
+            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
         )
+        diff_staged = _run_git_checked(
+            resolved_cwd,
+            ["diff", "--cached", *diff_flags],
+            full_overrides,
+            op_name="diff --cached",
+            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
+        )
+        diff_work = _run_git_checked(
+            resolved_cwd,
+            ["diff", *diff_flags],
+            full_overrides,
+            op_name="diff",
+            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
+        )
+        stat_text = "[staged]\n" + stat_staged + "\n[unstaged]\n" + stat_work
+        diff_text = "[staged]\n" + diff_staged + "\n[unstaged]\n" + diff_work
 
     bounded_diff, truncated = _truncate_utf8_lines(diff_text, GIT_DIFF_MAX_BYTES)
     coverage = {
@@ -1459,11 +1785,6 @@ _ARCHIVE_MARKER_NAMES: frozenset[str] = frozenset(
     {"runs", "locks", ".lock", "index.jsonl", "latest", "verified_backends.json"}
 )
 
-_NON_GIT_STDERR_PREFIXES: tuple[str, ...] = (
-    "fatal: not a git repository (or any of the parent directories):",
-    "fatal: not a git repository (or any parent up to mount point ",
-)
-
 
 def _is_same_or_inside(parent: Path, candidate: Path) -> bool:
     """Return True if candidate == parent or candidate lies beneath parent."""
@@ -1472,148 +1793,6 @@ def _is_same_or_inside(parent: Path, candidate: Path) -> bool:
     except ValueError:
         return False
     return common == parent
-
-
-def _is_genuine_non_git_error(returncode: int, stderr_text: str) -> bool:
-    """Return True only when git rev-parse failed strictly because cwd is outside any Git repo."""
-    if returncode != 128:
-        return False
-    lines = [line.strip() for line in stderr_text.splitlines() if line.strip()]
-    if not lines:
-        return False
-    if any(line.lower().startswith("error:") for line in lines):
-        return False
-    fatal_lines = [line for line in lines if line.lower().startswith("fatal:")]
-    if len(fatal_lines) != 1:
-        return False
-    return fatal_lines[0].lower().startswith(_NON_GIT_STDERR_PREFIXES)
-
-
-def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
-    """Fail fast if an ancestor .git entry exists but is unreadable, unsearchable, or broken."""
-    if os.environ.get("GIT_DIR"):
-        return
-    across_fs = os.environ.get("GIT_DISCOVERY_ACROSS_FILESYSTEM", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-    ceilings_raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
-    ceilings = {
-        Path(os.path.realpath(entry))
-        for entry in ceilings_raw.split(os.pathsep)
-        if entry and os.path.isabs(entry)
-    }
-    try:
-        cwd_dev = os.stat(resolved_cwd).st_dev
-    except OSError as exc:
-        raise ReviewError(f"Failed to stat working directory {resolved_cwd}: {exc}") from exc
-
-    cur = resolved_cwd
-    while True:
-        if cur != resolved_cwd and cur in ceilings:
-            break
-        if not across_fs:
-            try:
-                if os.stat(cur).st_dev != cwd_dev:
-                    break
-            except OSError as exc:
-                raise ReviewError(f"Failed to stat ancestor directory {cur}: {exc}") from exc
-
-        dot_git = cur / ".git"
-        try:
-            l_st = os.lstat(dot_git)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise ReviewError(f"Failed to inspect Git metadata at {dot_git}: {exc}") from exc
-        else:
-            if stat.S_ISLNK(l_st.st_mode):
-                try:
-                    target_st = os.stat(dot_git)
-                except OSError as exc:
-                    raise ReviewError(f"Broken or inaccessible Git metadata symlink at {dot_git}: {exc}") from exc
-            else:
-                target_st = l_st
-
-            if stat.S_ISDIR(target_st.st_mode):
-                if not os.access(dot_git, os.R_OK | os.X_OK):
-                    raise ReviewError(f"Inaccessible Git metadata directory: {dot_git}")
-                head_path = dot_git / "HEAD"
-                try:
-                    os.lstat(head_path)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    raise ReviewError(f"Failed to inspect Git HEAD at {head_path}: {exc}") from exc
-                else:
-                    try:
-                        head_st = os.stat(head_path)
-                    except OSError as exc:
-                        raise ReviewError(f"Broken or inaccessible Git HEAD at {head_path}: {exc}") from exc
-                    if stat.S_ISREG(head_st.st_mode) and not os.access(head_path, os.R_OK):
-                        raise ReviewError(f"Unreadable Git HEAD file: {head_path}")
-
-                for sub_name in ("objects", "refs"):
-                    sub_path = dot_git / sub_name
-                    try:
-                        os.lstat(sub_path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        raise ReviewError(f"Failed to inspect Git {sub_name} directory at {sub_path}: {exc}") from exc
-                    else:
-                        try:
-                            sub_st = os.stat(sub_path)
-                        except OSError as exc:
-                            raise ReviewError(f"Broken or inaccessible Git {sub_name} directory at {sub_path}: {exc}") from exc
-                        if stat.S_ISDIR(sub_st.st_mode) and not os.access(sub_path, os.X_OK):
-                            raise ReviewError(f"Unsearchable Git {sub_name} directory: {sub_path}")
-            elif stat.S_ISREG(target_st.st_mode) and not os.access(dot_git, os.R_OK):
-                raise ReviewError(f"Unreadable Git metadata file: {dot_git}")
-
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-
-
-def _discover_git_root(resolved_cwd: Path) -> Path | None:
-    """Discover canonical Git top-level directory for resolved_cwd, failing fast on operational errors."""
-    try:
-        proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(resolved_cwd),
-                "-c",
-                "core.fsmonitor=",
-                "-c",
-                "core.quotepath=false",
-                "rev-parse",
-                "--show-toplevel",
-            ],
-            capture_output=True,
-            timeout=10,
-            stdin=subprocess.DEVNULL,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "LANGUAGE": "C"},
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ReviewError(f"Failed to discover Git root for {resolved_cwd}: {exc}") from exc
-    if proc.returncode == 0:
-        top = os.fsdecode(proc.stdout.rstrip(b"\r\n"))
-        if not top:
-            raise ReviewError(f"Git root discovery returned empty output for {resolved_cwd}.")
-        return Path(os.path.realpath(top))
-
-    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
-    if _is_genuine_non_git_error(proc.returncode, stderr_text):
-        _check_inaccessible_ancestor_git(resolved_cwd)
-        return None
-    raise ReviewError(
-        f"Git root discovery failed for {resolved_cwd} (exit {proc.returncode}): {stderr_text or 'unknown error'}"
-    )
 
 
 def _resolve_archive_root(cache_dir: Path | str) -> Path:
