@@ -250,8 +250,16 @@ def get_cli_version(backend: str, bin_path: Path, child_env: Mapping[str, str]) 
     return version_line
 
 
-def _extract_passed_attestation(att: Any) -> tuple[str, str | None] | None:
-    """Return (cli_version, verified_at) if att is a passed Attestation record."""
+@dataclass(frozen=True)
+class _PassedAttestation:
+    """Extracted verified Attestation version and timestamp."""
+
+    cli_version: str
+    verified_at: str | None
+
+
+def _extract_passed_attestation(att: Any) -> _PassedAttestation | None:
+    """Return _PassedAttestation if att is a passed Attestation record."""
     if not isinstance(att, dict) or att.get("smoke_passed") is not True:
         return None
     ver = att.get("cli_version")
@@ -263,13 +271,13 @@ def _extract_passed_attestation(att: Any) -> tuple[str, str | None] | None:
         if isinstance(verified_at_raw, str) and verified_at_raw.strip()
         else None
     )
-    return ver.strip(), verified_at
+    return _PassedAttestation(cli_version=ver.strip(), verified_at=verified_at)
 
 
 def _is_matching_attestation(att: Any, cli_version: str) -> bool:
     """Return True when att records a passed smoke check for the exact cli_version."""
     extracted = _extract_passed_attestation(att)
-    return extracted is not None and extracted[0] == cli_version
+    return extracted is not None and extracted.cli_version == cli_version
 
 
 # ---------------------------------------------------------------------------
@@ -4166,7 +4174,7 @@ class ReviewerProbeReport:
     reviewers: tuple[ReviewerProbeResult, ...]
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize full backend probe report for --check-backends --json."""
+        """Serialize full Reviewer probe report for --check-backends --json."""
         return {
             "cache_dir": str(self.cache_dir),
             "attestation_file": str(self.cache_dir / "verified_backends.json"),
@@ -4207,8 +4215,8 @@ def _probe_single_reviewer(
 ) -> ReviewerProbeResult:
     """Discover one Reviewer binary, probe its isolated version, and classify Attestation."""
     passed = _extract_passed_attestation(attestation)
-    attested_version = passed[0] if passed is not None else None
-    verified_at = passed[1] if passed is not None else None
+    attested_version = passed.cli_version if passed is not None else None
+    verified_at = passed.verified_at if passed is not None else None
 
     bin_path = resolve_binary(name, env)
     if bin_path is None:

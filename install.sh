@@ -186,7 +186,14 @@ do_check() {
   if [ "$py_ok" -eq 1 ]; then
     local probe_json=""
     if probe_json="$(python3 "$SKILL_SRC/scripts/review.py" --check-backends --cache-dir "$CACHE_DIR" --json)"; then
-      if python3 - "$probe_json" <<'PY'
+      local parse_ok=""
+      local probe_summaries=""
+      {
+        IFS= read -r -d '' parse_ok || true
+        IFS= read -r -d '' probe_summaries || true
+        IFS= read -r -d '' codex_bin || true
+        IFS= read -r -d '' claude_bin || true
+      } < <(python3 - "$probe_json" <<'PY'
 import json
 import sys
 
@@ -201,27 +208,34 @@ if not isinstance(reviewers, list):
     sys.stderr.write("FAIL: Invalid --check-backends payload: missing reviewers list.\n")
     sys.exit(1)
 
+summaries = []
+by_name = {}
 for rec in reviewers:
-    if isinstance(rec, dict) and isinstance(rec.get("summary"), str):
-        print(rec["summary"])
-PY
-      then
-        {
-          IFS= read -r -d '' codex_bin || true
-          IFS= read -r -d '' claude_bin || true
-        } < <(python3 - "$probe_json" <<'PY'
-import json
-import sys
+    if not isinstance(rec, dict):
+        continue
+    summary = rec.get("summary")
+    if isinstance(summary, str):
+        summaries.append(summary)
+    name = rec.get("name")
+    bpath = rec.get("binary_path")
+    if isinstance(name, str) and isinstance(bpath, str) and bpath:
+        by_name[name] = bpath
 
-data = json.loads(sys.argv[1])
-by_name = {
-    rec["name"]: rec.get("binary_path") or ""
-    for rec in data.get("reviewers", [])
-    if isinstance(rec, dict) and isinstance(rec.get("name"), str)
-}
-sys.stdout.write(f"{by_name.get('codex', '')}\0{by_name.get('claude', '')}\0")
+sys.stdout.write(
+    "OK\0"
+    + "\n".join(summaries)
+    + "\0"
+    + by_name.get("codex", "")
+    + "\0"
+    + by_name.get("claude", "")
+    + "\0"
+)
 PY
-        )
+      )
+      if [ "$parse_ok" = "OK" ]; then
+        if [ -n "$probe_summaries" ]; then
+          printf '%s\n' "$probe_summaries"
+        fi
       else
         failures=$((failures + 1))
       fi

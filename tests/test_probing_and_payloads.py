@@ -526,6 +526,37 @@ def _git_run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=False)
 
 
+def _install_nvm_codex_symlink(fake_home: Path, codex_script_body: str) -> tuple[Path, Path]:
+    """Stage fake nvm Node runtime and symlinked codex.js under fake_home."""
+    nvm_ver_dir = fake_home / ".nvm" / "versions" / "node" / "v22.14.0"
+    nvm_bin = nvm_ver_dir / "bin"
+    nvm_pkg_bin = nvm_ver_dir / "lib" / "node_modules" / "@openai" / "codex" / "bin"
+    nvm_bin.mkdir(parents=True)
+    nvm_pkg_bin.mkdir(parents=True)
+    _create_mock_bin(
+        nvm_bin,
+        "node",
+        "import runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n",
+        shebang=f"#!{sys.executable}",
+    )
+    codex_js = _create_mock_bin(
+        nvm_pkg_bin,
+        "codex.js",
+        codex_script_body,
+        shebang="#!/usr/bin/env node",
+    )
+    nvm_codex_link = nvm_bin / "codex"
+    os.symlink(os.path.relpath(codex_js, nvm_bin), nvm_codex_link)
+    return nvm_bin, nvm_codex_link
+
+
+def _install_local_claude(fake_home: Path, script_body: str) -> Path:
+    """Stage fake claude executable under fake_home/.local/bin."""
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    return _create_mock_bin(local_bin, "claude", script_body)
+
+
 class CheckBackendsCliTests(unittest.TestCase):
     def test_absent_paths_and_sentinel_archive_zero_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -657,37 +688,19 @@ class CheckBackendsCliTests(unittest.TestCase):
             missing_cwd = root / "missing_cwd"
 
             # 1. codex ONLY under ~/.nvm/versions/node/v22.14.0/bin/codex symlink -> ../lib/...
-            nvm_ver_dir = fake_home / ".nvm" / "versions" / "node" / "v22.14.0"
-            nvm_bin = nvm_ver_dir / "bin"
-            nvm_pkg_bin = nvm_ver_dir / "lib" / "node_modules" / "@openai" / "codex" / "bin"
-            nvm_bin.mkdir(parents=True)
-            nvm_pkg_bin.mkdir(parents=True)
-            _create_mock_bin(
-                nvm_bin,
-                "node",
-                "import runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n",
-                shebang=f"#!{sys.executable}",
-            )
-            codex_js = _create_mock_bin(
-                nvm_pkg_bin,
-                "codex.js",
+            nvm_bin, nvm_codex_link = _install_nvm_codex_symlink(
+                fake_home,
                 """
 import os, sys
 for forbidden in ("ANTIGRAVITY_AGENT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
     assert forbidden not in os.environ, f"Leaked {forbidden} into codex"
 print("codex-cli 0.179.0")
 """,
-                shebang="#!/usr/bin/env node",
             )
-            nvm_codex_link = nvm_bin / "codex"
-            os.symlink(os.path.relpath(codex_js, nvm_bin), nvm_codex_link)
 
             # 2. claude ONLY under ~/.local/bin/claude
-            local_bin = fake_home / ".local" / "bin"
-            local_bin.mkdir(parents=True)
-            claude_bin = _create_mock_bin(
-                local_bin,
-                "claude",
+            claude_bin = _install_local_claude(
+                fake_home,
                 """
 import os, sys
 for forbidden in ("ANTIGRAVITY_AGENT", "CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
@@ -931,20 +944,8 @@ class InstallerCheckParityTests(unittest.TestCase):
             self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
 
             # 2. nvm-symlinked codex (sibling node, not on PATH) supporting --version and mcp list
-            nvm_ver_dir = fake_home / ".nvm" / "versions" / "node" / "v22.14.0"
-            nvm_bin = nvm_ver_dir / "bin"
-            nvm_pkg_bin = nvm_ver_dir / "lib" / "node_modules" / "@openai" / "codex" / "bin"
-            nvm_bin.mkdir(parents=True)
-            nvm_pkg_bin.mkdir(parents=True)
-            _create_mock_bin(
-                nvm_bin,
-                "node",
-                "import runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n",
-                shebang=f"#!{sys.executable}",
-            )
-            codex_js = _create_mock_bin(
-                nvm_pkg_bin,
-                "codex.js",
+            _, nvm_codex_link = _install_nvm_codex_symlink(
+                fake_home,
                 """
 import os, sys
 if "--version" in sys.argv:
@@ -959,17 +960,11 @@ if sys.argv[1:3] == ["mcp", "list"]:
     sys.exit(0)
 sys.exit(1)
 """,
-                shebang="#!/usr/bin/env node",
             )
-            nvm_codex_link = nvm_bin / "codex"
-            os.symlink(os.path.relpath(codex_js, nvm_bin), nvm_codex_link)
 
             # 3. ~/.local/bin/claude (not on PATH) supporting --version and auth status
-            local_bin = fake_home / ".local" / "bin"
-            local_bin.mkdir(parents=True)
-            _create_mock_bin(
-                local_bin,
-                "claude",
+            _install_local_claude(
+                fake_home,
                 """
 import os, sys
 for forbidden in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
