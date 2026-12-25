@@ -410,7 +410,7 @@ def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
                     if not os.access(head_path, os.R_OK):
                         raise ReviewError(f"Unreadable Git HEAD file: {head_path}")
                     try:
-                        head_fd = os.open(head_path, os.O_RDONLY | os.O_NONBLOCK)
+                        head_fd = os.open(head_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
                     except OSError as exc:
                         raise ReviewError(f"Failed to open Git HEAD at {head_path}: {exc}") from exc
                     try:
@@ -422,20 +422,21 @@ def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
                     finally:
                         os.close(head_fd)
                     head_text = head_raw.decode("utf-8", errors="replace").strip()
-                    if not (
-                        (head_text.startswith("ref:") and bool(head_text[4:].strip()))
-                        or _GIT_HEAD_SHA_RE.fullmatch(head_text)
-                    ):
+                    is_valid_symref = False
+                    if head_text.startswith("ref:"):
+                        ref_target = head_text[4:].strip()
+                        is_valid_symref = ref_target.startswith("refs/") and len(ref_target) > len("refs/")
+                    if not (is_valid_symref or _GIT_HEAD_SHA_RE.fullmatch(head_text)):
                         raise ReviewError(f"Corrupt or empty Git HEAD file: {head_path}")
 
-                has_objects_dir = False
-                has_refs_dir = False
+                present_subdirs: list[str] = []
+                missing_subdirs: list[str] = []
                 for sub_name in ("objects", "refs"):
                     sub_path = dot_git / sub_name
                     try:
                         os.lstat(sub_path)
                     except FileNotFoundError:
-                        pass
+                        missing_subdirs.append(sub_name)
                     except OSError as exc:
                         raise ReviewError(f"Failed to inspect Git {sub_name} directory at {sub_path}: {exc}") from exc
                     else:
@@ -443,16 +444,19 @@ def _check_inaccessible_ancestor_git(resolved_cwd: Path) -> None:
                             sub_st = os.stat(sub_path)
                         except OSError as exc:
                             raise ReviewError(f"Broken or inaccessible Git {sub_name} directory at {sub_path}: {exc}") from exc
-                        if stat.S_ISDIR(sub_st.st_mode):
-                            if not os.access(sub_path, os.X_OK):
-                                raise ReviewError(f"Unsearchable Git {sub_name} directory: {sub_path}")
-                            if sub_name == "objects":
-                                has_objects_dir = True
-                            elif sub_name == "refs":
-                                has_refs_dir = True
+                        if not stat.S_ISDIR(sub_st.st_mode):
+                            raise ReviewError(f"Invalid non-directory Git {sub_name} entry: {sub_path}")
+                        if not os.access(sub_path, os.X_OK):
+                            raise ReviewError(f"Unsearchable Git {sub_name} directory: {sub_path}")
+                        present_subdirs.append(sub_name)
 
-                if head_missing and has_objects_dir and has_refs_dir:
-                    raise ReviewError(f"Corrupt Git repository (missing HEAD): {dot_git}")
+                if not head_missing or present_subdirs:
+                    if head_missing:
+                        raise ReviewError(f"Corrupt Git repository (missing HEAD): {dot_git}")
+                    if missing_subdirs:
+                        raise ReviewError(
+                            f"Corrupt Git repository (missing {', '.join(missing_subdirs)}): {dot_git}"
+                        )
             elif stat.S_ISREG(target_st.st_mode) and not os.access(dot_git, os.R_OK):
                 raise ReviewError(f"Unreadable Git metadata file: {dot_git}")
 
@@ -494,15 +498,25 @@ def _run_git_raw(
         raise ReviewError(f"Failed to run Git {op_label} in {cwd}: {exc}") from exc
 
 
+def _resolve_target_cwd(cwd: Path | str) -> Path:
+    """Validate target working directory exists and resolve user home and symlinks."""
+    cwd_raw = str(cwd)
+    cwd_expanded = os.path.expanduser(cwd_raw)
+    if not os.path.exists(cwd_expanded):
+        raise ReviewError(f"--cwd does not exist: {cwd_raw}")
+    if not os.path.isdir(cwd_expanded):
+        raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
+    return Path(os.path.realpath(cwd_expanded))
+
+
 def _run_git_checked(
     cwd: Path,
     args: list[str],
     config_overrides: list[str],
     *,
     op_name: str,
-    timeout: float | None = None,
 ) -> str:
-    proc = _run_git_raw(cwd, args, config_overrides, timeout=timeout)
+    proc = _run_git_raw(cwd, args, config_overrides)
     if proc.returncode != 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ReviewError(
@@ -550,14 +564,9 @@ def _is_missing_head_revision_error(returncode: int, stderr_text: str) -> bool:
     return len(lines) == 1 and lines[0].lower() == _UNBORN_HEAD_STDERR
 
 
-def _has_committed_head(
-    cwd: Path,
-    config_overrides: list[str],
-    *,
-    timeout: float | None = None,
-) -> bool:
+def _has_committed_head(cwd: Path, config_overrides: list[str]) -> bool:
     """Return True if HEAD resolves to a commit, False only for a genuine unborn branch, else raise ReviewError."""
-    head_proc = _run_git_raw(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], config_overrides, timeout=timeout)
+    head_proc = _run_git_raw(cwd, ["rev-parse", "--verify", "HEAD^{commit}"], config_overrides)
     if head_proc.returncode == 0:
         resolved_oid = head_proc.stdout.decode("utf-8", errors="replace").strip()
         if not resolved_oid:
@@ -570,7 +579,7 @@ def _has_committed_head(
             f"Git rev-parse --verify HEAD^{{commit}} failed in {cwd} (exit {head_proc.returncode}): {head_err or 'unknown error'}"
         )
 
-    sym_proc = _run_git_raw(cwd, ["symbolic-ref", "--quiet", "HEAD"], config_overrides, timeout=timeout)
+    sym_proc = _run_git_raw(cwd, ["symbolic-ref", "--quiet", "HEAD"], config_overrides)
     sym_ref = sym_proc.stdout.decode("utf-8", errors="replace").strip()
     sym_err = sym_proc.stderr.decode("utf-8", errors="replace").strip()
     if sym_proc.returncode != 0 or not sym_ref.startswith("refs/"):
@@ -582,7 +591,7 @@ def _has_committed_head(
             detail = f"unexpected symbolic-ref output {sym_ref!r} (exit {sym_proc.returncode})"
         raise ReviewError(f"Git HEAD verification failed in {cwd}: {detail} (rev-parse stderr: {head_err})")
 
-    ref_proc = _run_git_raw(cwd, ["show-ref", "--verify", "--quiet", "--", sym_ref], config_overrides, timeout=timeout)
+    ref_proc = _run_git_raw(cwd, ["show-ref", "--verify", "--quiet", "--", sym_ref], config_overrides)
     ref_out = ref_proc.stdout.decode("utf-8", errors="replace").strip()
     ref_err = ref_proc.stderr.decode("utf-8", errors="replace").strip()
     if ref_proc.returncode == 1 and not ref_out and not ref_err:
@@ -605,13 +614,7 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
     Memory caveat: raw ``git diff`` stdout is captured in full in memory before applying the 64 KiB
     (``GIT_DIFF_MAX_BYTES``) UTF-8 line/codepoint truncation cap; streaming capture is deferred.
     """
-    cwd_raw = str(cwd)
-    cwd_expanded = os.path.expanduser(cwd_raw)
-    if not os.path.exists(cwd_expanded):
-        raise ReviewError(f"--cwd does not exist: {cwd_raw}")
-    if not os.path.isdir(cwd_expanded):
-        raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
-    resolved_cwd = Path(os.path.realpath(cwd_expanded))
+    resolved_cwd = _resolve_target_cwd(cwd)
 
     base_overrides = list(_GIT_BASE_OVERRIDES)
     git_root = _discover_git_root(resolved_cwd, timeout=GIT_SNAPSHOT_TIMEOUT_SEC)
@@ -625,7 +628,6 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
         resolved_cwd,
         ["config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|smudge|required)$"],
         base_overrides,
-        timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
     )
     filter_err = filter_proc.stderr.decode("utf-8", errors="replace").strip()
     if not (filter_proc.returncode == 0 or (filter_proc.returncode == 1 and not filter_err)):
@@ -649,74 +651,29 @@ def collect_git_snapshot(cwd: Path) -> tuple[str, dict[str, Any]]:
 
     full_overrides = [*base_overrides, *filter_overrides]
 
-    status_text = _run_git_checked(
-        resolved_cwd,
-        ["status", "--porcelain=v1", "-uall"],
-        full_overrides,
-        op_name="status",
-        timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-    )
+    def _git_checked(args: list[str], *, op_name: str) -> str:
+        return _run_git_checked(resolved_cwd, args, full_overrides, op_name=op_name)
+
+    status_text = _git_checked(["status", "--porcelain=v1", "-uall"], op_name="status")
     untracked_files = [line[3:] for line in status_text.split("\n") if line.startswith("?? ")]
 
-    stage_text = _run_git_checked(
-        resolved_cwd,
-        ["ls-files", "--stage"],
-        full_overrides,
-        op_name="ls-files --stage",
-        timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-    )
+    stage_text = _git_checked(["ls-files", "--stage"], op_name="ls-files --stage")
     submodule_paths = [
         line.split("\t", 1)[1]
         for line in stage_text.split("\n")
         if line.startswith("160000 ") and "\t" in line
     ]
 
-    has_head = _has_committed_head(resolved_cwd, full_overrides, timeout=GIT_SNAPSHOT_TIMEOUT_SEC)
+    has_head = _has_committed_head(resolved_cwd, full_overrides)
     diff_flags = ["--no-ext-diff", "--no-textconv", "--no-color"]
     if has_head:
-        stat_text = _run_git_checked(
-            resolved_cwd,
-            ["diff", *diff_flags, "--stat", "HEAD"],
-            full_overrides,
-            op_name="diff --stat HEAD",
-            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-        )
-        diff_text = _run_git_checked(
-            resolved_cwd,
-            ["diff", *diff_flags, "HEAD"],
-            full_overrides,
-            op_name="diff HEAD",
-            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-        )
+        stat_text = _git_checked(["diff", *diff_flags, "--stat", "HEAD"], op_name="diff --stat HEAD")
+        diff_text = _git_checked(["diff", *diff_flags, "HEAD"], op_name="diff HEAD")
     else:
-        stat_staged = _run_git_checked(
-            resolved_cwd,
-            ["diff", "--cached", *diff_flags, "--stat"],
-            full_overrides,
-            op_name="diff --cached --stat",
-            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-        )
-        stat_work = _run_git_checked(
-            resolved_cwd,
-            ["diff", *diff_flags, "--stat"],
-            full_overrides,
-            op_name="diff --stat",
-            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-        )
-        diff_staged = _run_git_checked(
-            resolved_cwd,
-            ["diff", "--cached", *diff_flags],
-            full_overrides,
-            op_name="diff --cached",
-            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-        )
-        diff_work = _run_git_checked(
-            resolved_cwd,
-            ["diff", *diff_flags],
-            full_overrides,
-            op_name="diff",
-            timeout=GIT_SNAPSHOT_TIMEOUT_SEC,
-        )
+        stat_staged = _git_checked(["diff", "--cached", *diff_flags, "--stat"], op_name="diff --cached --stat")
+        stat_work = _git_checked(["diff", *diff_flags, "--stat"], op_name="diff --stat")
+        diff_staged = _git_checked(["diff", "--cached", *diff_flags], op_name="diff --cached")
+        diff_work = _git_checked(["diff", *diff_flags], op_name="diff")
         stat_text = "[staged]\n" + stat_staged + "\n[unstaged]\n" + stat_work
         diff_text = "[staged]\n" + diff_staged + "\n[unstaged]\n" + diff_work
 
@@ -1808,14 +1765,7 @@ def _validate_workspace_hygiene(
 ) -> tuple[Path, Path, Path | None]:
     """Validate Workspace Hygiene for cwd and cache_dir without creating directories."""
     resolved_cache = _resolve_archive_root(cache_dir)
-
-    cwd_raw = str(cwd)
-    cwd_expanded = os.path.expanduser(cwd_raw)
-    if not os.path.exists(cwd_expanded):
-        raise ReviewError(f"--cwd does not exist: {cwd_raw}")
-    if not os.path.isdir(cwd_expanded):
-        raise ReviewError(f"--cwd is not a directory: {cwd_raw}")
-    resolved_cwd = Path(os.path.realpath(cwd_expanded))
+    resolved_cwd = _resolve_target_cwd(cwd)
 
     git_root = _discover_git_root(resolved_cwd)
     if git_root is not None:

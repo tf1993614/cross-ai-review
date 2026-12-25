@@ -131,24 +131,37 @@ class GitSnapshotFailFastTests(unittest.TestCase):
                 review.collect_git_snapshot(bare_repo)
             self.assertIn("work tree", str(ctx_bare.exception))
 
-            # 4. Empty, garbage, directory, and missing .git/HEAD
-            for label, head_action in (
-                ("empty_head", lambda hp: hp.write_text("", encoding="utf-8")),
-                ("garbage_head", lambda hp: hp.write_text("not-a-ref\n", encoding="utf-8")),
-                ("dir_head", lambda hp: (hp.unlink(), hp.mkdir())),
-                ("missing_head", lambda hp: hp.unlink()),
+            # 4. Empty, garbage, non-refs/ symref, directory, missing HEAD, and missing/file objects/refs
+            def _make_dir_head(r: Path) -> None:
+                (r / ".git" / "HEAD").unlink()
+                (r / ".git" / "HEAD").mkdir()
+
+            def _replace_dir_with_file(path: Path) -> None:
+                shutil.rmtree(path)
+                path.write_text("x", encoding="utf-8")
+
+            for label, expected_substr, repo_action in (
+                ("empty_head", "HEAD", lambda r: (r / ".git" / "HEAD").write_text("", encoding="utf-8")),
+                ("garbage_head", "HEAD", lambda r: (r / ".git" / "HEAD").write_text("not-a-ref\n", encoding="utf-8")),
+                ("symref_without_refs_prefix", "HEAD", lambda r: (r / ".git" / "HEAD").write_text("ref: main\n", encoding="utf-8")),
+                ("dir_head", "HEAD", _make_dir_head),
+                ("missing_head", "HEAD", lambda r: (r / ".git" / "HEAD").unlink()),
+                ("missing_objects", "objects", lambda r: shutil.rmtree(r / ".git" / "objects")),
+                ("missing_refs", "refs", lambda r: shutil.rmtree(r / ".git" / "refs")),
+                ("file_objects", "objects", lambda r: _replace_dir_with_file(r / ".git" / "objects")),
+                ("file_refs", "refs", lambda r: _replace_dir_with_file(r / ".git" / "refs")),
             ):
-                with self.subTest(head_case=label):
+                with self.subTest(corrupt_dotgit=label):
                     repo = root / label
                     repo.mkdir()
                     self.assertEqual(_git(repo, "init").returncode, 0)
-                    head_action(repo / ".git" / "HEAD")
+                    repo_action(repo)
                     with self.assertRaises(review.ReviewError) as ctx_snap:
                         review.collect_git_snapshot(repo)
-                    self.assertIn("HEAD", str(ctx_snap.exception))
+                    self.assertIn(expected_substr, str(ctx_snap.exception))
                     with self.assertRaises(review.ReviewError) as ctx_open:
                         review.ReviewArchive.open(repo, outside_cache)
-                    self.assertIn("HEAD", str(ctx_open.exception))
+                    self.assertIn(expected_substr, str(ctx_open.exception))
                     self.assertFalse(outside_cache.exists())
 
             # 5. Dangling .git symlink and inaccessible .git entries
@@ -548,7 +561,7 @@ class GitUnbornHeadTests(unittest.TestCase):
                 review.collect_git_snapshot(del_obj)
             self.assertIn("bad object HEAD", str(ctx_del_obj.exception))
 
-            # 3. Corrupt detached HEAD (all zeros)
+            # 3. Corrupt detached HEAD (all zeros) and truncated symref ("ref: refs/")
             corrupt_detached = root / "corrupt_detached"
             corrupt_detached.mkdir()
             self.assertEqual(_git(corrupt_detached, "init").returncode, 0)
@@ -556,6 +569,14 @@ class GitUnbornHeadTests(unittest.TestCase):
             with self.assertRaises(review.ReviewError) as ctx_detached:
                 review.collect_git_snapshot(corrupt_detached)
             self.assertIn("detached", str(ctx_detached.exception))
+
+            empty_refs_sym = root / "symref_empty_refs_prefix"
+            empty_refs_sym.mkdir()
+            self.assertEqual(_git(empty_refs_sym, "init").returncode, 0)
+            (empty_refs_sym / ".git" / "HEAD").write_text("ref: refs/\n", encoding="utf-8")
+            with self.assertRaises(review.ReviewError) as ctx_empty_refs:
+                review.collect_git_snapshot(empty_refs_sym)
+            self.assertIn("No such ref", str(ctx_empty_refs.exception))
 
             # 4. HEAD pointing to a blob or tree object instead of a commit
             blob_head = root / "blob_head"
@@ -892,6 +913,14 @@ class CodeModeRunReviewIntegrationTests(unittest.TestCase):
             self.assertFalse(cache.exists())
 
     def test_utf8_boundary_truncation_multiline_and_single_oversized_line(self) -> None:
+        def _assert_truncated_utf8_diff(repo: Path) -> None:
+            snap, cov = review.collect_git_snapshot(repo)
+            self.assertTrue(cov["diff_truncated"])
+            self.assertGreater(cov["diff_total_bytes"], review.GIT_DIFF_MAX_BYTES)
+            diff_sec = snap.split("[GIT DIFF]\n", 1)[1].split("\n\n[COVERAGE NOTE]", 1)[0]
+            self.assertLessEqual(len(diff_sec.encode("utf-8")), review.GIT_DIFF_MAX_BYTES)
+            self.assertEqual(snap.encode("utf-8").decode("utf-8"), snap)
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
 
@@ -903,13 +932,7 @@ class CodeModeRunReviewIntegrationTests(unittest.TestCase):
             self.assertEqual(_git(multi_repo, "add", "multi.txt").returncode, 0)
             self.assertEqual(_git(multi_repo, "commit", "-m", "init").returncode, 0)
             (multi_repo / "multi.txt").write_text(("中文多字节截断边界测试行。\n") * 2500, encoding="utf-8")
-
-            snap_m, cov_m = review.collect_git_snapshot(multi_repo)
-            self.assertTrue(cov_m["diff_truncated"])
-            self.assertGreater(cov_m["diff_total_bytes"], review.GIT_DIFF_MAX_BYTES)
-            diff_sec_m = snap_m.split("[GIT DIFF]\n", 1)[1].split("\n\n[COVERAGE NOTE]", 1)[0]
-            self.assertLessEqual(len(diff_sec_m.encode("utf-8")), review.GIT_DIFF_MAX_BYTES)
-            self.assertEqual(snap_m.encode("utf-8").decode("utf-8"), snap_m)
+            _assert_truncated_utf8_diff(multi_repo)
 
             # 2. Single oversized multi-byte UTF-8 line (> 64 KiB on one line)
             single_repo = root / "single_utf8"
@@ -919,10 +942,4 @@ class CodeModeRunReviewIntegrationTests(unittest.TestCase):
             self.assertEqual(_git(single_repo, "add", "single.txt").returncode, 0)
             self.assertEqual(_git(single_repo, "commit", "-m", "init").returncode, 0)
             (single_repo / "single.txt").write_text(("汉" * 25000) + "\n", encoding="utf-8")
-
-            snap_s, cov_s = review.collect_git_snapshot(single_repo)
-            self.assertTrue(cov_s["diff_truncated"])
-            self.assertGreater(cov_s["diff_total_bytes"], review.GIT_DIFF_MAX_BYTES)
-            diff_sec_s = snap_s.split("[GIT DIFF]\n", 1)[1].split("\n\n[COVERAGE NOTE]", 1)[0]
-            self.assertLessEqual(len(diff_sec_s.encode("utf-8")), review.GIT_DIFF_MAX_BYTES)
-            self.assertEqual(snap_s.encode("utf-8").decode("utf-8"), snap_s)
+            _assert_truncated_utf8_diff(single_repo)
