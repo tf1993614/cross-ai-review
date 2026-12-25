@@ -98,6 +98,8 @@ def _install_fake_clis(
     cmd_log: Path | None = None,
     version_log: Path | None = None,
     spawn_log: Path | None = None,
+    invocation_log: Path | None = None,
+    shebang: str = "#!/usr/bin/env python3",
 ) -> None:
     def _opt_log(path: Path | None, line_expr: str) -> str:
         if path is None:
@@ -113,36 +115,51 @@ def _install_fake_clis(
     codex_cmd = _opt_log(cmd_log, 'json.dumps({"reviewer": "codex", "argv": sys.argv}) + "\\n"')
     claude_cmd = _opt_log(cmd_log, 'json.dumps({"reviewer": "claude", "argv": sys.argv}) + "\\n"')
     agy_cmd = _opt_log(cmd_log, 'json.dumps({"reviewer": "agy", "argv": sys.argv}) + "\\n"')
+    codex_inv = _opt_log(
+        invocation_log,
+        'json.dumps({"reviewer": "codex", "argv": sys.argv, "stdin": _stdin_data, "env": dict(os.environ)}) + "\\n"',
+    )
+    claude_inv = _opt_log(
+        invocation_log,
+        'json.dumps({"reviewer": "claude", "argv": sys.argv, "stdin": _stdin_data, "env": dict(os.environ)}) + "\\n"',
+    )
+    agy_inv = _opt_log(
+        invocation_log,
+        'json.dumps({"reviewer": "agy", "argv": sys.argv, "stdin": _stdin_data, "env": dict(os.environ)}) + "\\n"',
+    )
 
     _create_mock_bin(
         bin_dir,
         "codex",
         f"""
-import json, sys
+import json, os, sys
 if "--version" in sys.argv:
     {codex_ver}
     print("codex-cli 0.179.0")
     sys.exit(0)
 {codex_spawn}
-_ = sys.stdin.read()
+_stdin_data = sys.stdin.read()
 {codex_cmd}
+{codex_inv}
 out_idx = sys.argv.index("-o") + 1
 open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
 print(json.dumps({{"type": "thread.started", "thread_id": "codex-sid-1"}}))
 print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat a.py"}}}}))
 print(json.dumps({{"type": "turn.completed"}}))
 """,
+        shebang=shebang,
     )
     if claude_fails:
         claude_body = f"""
-import json, sys
+import json, os, sys
 if "--version" in sys.argv:
     {claude_ver}
     print("2.1.335")
     sys.exit(0)
 {claude_spawn}
-_ = sys.stdin.read()
+_stdin_data = sys.stdin.read()
 {claude_cmd}
+{claude_inv}
 print(json.dumps({{
     "type": "result", "subtype": "success", "is_error": True,
     "session_id": "cl-fail", "result": "Failed to authenticate: OAuth session expired"
@@ -151,36 +168,40 @@ sys.exit(1)
 """
     else:
         claude_body = f"""
-import json, sys
+import json, os, sys
 if "--version" in sys.argv:
     {claude_ver}
     print("2.1.335")
     sys.exit(0)
 {claude_spawn}
-_ = sys.stdin.read()
+_stdin_data = sys.stdin.read()
 {claude_cmd}
+{claude_inv}
 print(json.dumps({{
     "type": "result", "subtype": "success", "is_error": False,
     "session_id": "claude-sid-1", "result": {VALID_FIVE_SECTION_REVIEW!r}
 }}))
 """
-    _create_mock_bin(bin_dir, "claude", claude_body)
+    _create_mock_bin(bin_dir, "claude", claude_body, shebang=shebang)
     _create_mock_bin(
         bin_dir,
         "agy",
         f"""
-import json, sys
+import json, os, sys
 if "--version" in sys.argv:
     {agy_ver}
     print("1.6.3")
     sys.exit(0)
 {agy_spawn}
+_stdin_data = sys.stdin.read()
 {agy_cmd}
+{agy_inv}
 print(json.dumps({{
     "status": "SUCCESS", "conversation_id": "agy-sid-1",
     "response": {VALID_FIVE_SECTION_REVIEW!r}
 }}))
 """,
+        shebang=shebang,
     )
 
 
@@ -591,7 +612,7 @@ time.sleep(30)
             self.assertEqual(cx_argv[cx_argv.index("-p") + 1], "deepseek")
             self.assertIn("codex-sid-1", cx_argv)
 
-            # 3. Multi-reviewer partial failure then resume with reviewer="all" skips failed reviewer
+            # 3. Multi-reviewer partial failure then resume="latest" with reviewer="all" skips failed reviewer
             _install_fake_clis(bin_dir, claude_fails=True, cmd_log=cmd_log)
             multi_first = review.run_review(
                 review.ReviewRequest(
@@ -614,7 +635,7 @@ time.sleep(30)
                         cache_dir=cache,
                         reviewer="all",
                         host="agy",
-                        resume=multi_first.run_id,
+                        resume="latest",
                     ),
                     env=env,
                 )
@@ -866,13 +887,14 @@ class SharedPreflightPolicyTests(unittest.TestCase):
             parent_id = _seed_partial_parent(bin_dir, cwd, cache)
             env = _clean_host_env(bin_dir)
 
-            # Seed an isolated=True Claude parent to verify bidirectional --isolated mismatch
+            # Seed an isolated=True Claude parent in a separate archive so cache's 'latest' stays pinned to parent_id
             _install_fake_clis(bin_dir)
+            iso_cache = root / "iso_cache"
             iso_parent = review.run_review(
                 review.ReviewRequest(
                     proposal="Seed isolated parent",
                     cwd=cwd,
-                    cache_dir=cache,
+                    cache_dir=iso_cache,
                     reviewer="claude",
                     host="agy",
                     isolated=True,
@@ -884,6 +906,10 @@ class SharedPreflightPolicyTests(unittest.TestCase):
                 (
                     review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, host="agy", resume="codex:codex-sid-1"),
                     "disabled",
+                ),
+                (
+                    review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, host="agy", resume="latest"),
+                    "multiple reviewers",
                 ),
                 (
                     review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, host="agy", resume=parent_id),
@@ -910,7 +936,7 @@ class SharedPreflightPolicyTests(unittest.TestCase):
                     "--isolated mismatch",
                 ),
                 (
-                    review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=cache, reviewer="claude", host="agy", isolated=False, resume=iso_parent.run_id),
+                    review.ReviewRequest(proposal="f", cwd=cwd, cache_dir=iso_cache, reviewer="claude", host="agy", isolated=False, resume=iso_parent.run_id),
                     "--isolated mismatch",
                 ),
                 (
@@ -1491,6 +1517,35 @@ print(json.dumps({{
                         )
                     self.assertIn("HOME", str(ctx_tilde.exception))
 
+            # Conversely, when env=None (default) and process HOME is unset, top-level entrypoints
+            # consistently match Path.home() fallback across archive, probe, and run_review.
+            unset_home_script = """
+import importlib.util, os, pathlib, sys
+review_py = sys.argv[1]
+spec = importlib.util.spec_from_file_location("cross_ai_review", review_py)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["cross_ai_review"] = mod
+spec.loader.exec_module(mod)
+
+expected_cache = pathlib.Path(os.path.realpath(pathlib.Path.home() / ".cache" / "cross-ai-review"))
+assert mod.ReviewArchive.open_readonly("~/.cache/cross-ai-review").root == expected_cache
+assert mod.probe_reviewers("~/.cache/cross-ai-review").cache_dir == expected_cache
+try:
+    mod.run_review(mod.ReviewRequest(proposal="x", cwd="~/__definitely_absent_dir__", host="agy"))
+except mod.ReviewError as exc:
+    assert "--cwd does not exist:" in str(exc), str(exc)
+else:
+    raise AssertionError("Expected ReviewError for absent tilde cwd")
+"""
+            unset_proc = subprocess.run(
+                [sys.executable, "-c", unset_home_script, str(REVIEW_PY)],
+                env={"PATH": str(sys_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(unset_proc.returncode, 0, unset_proc.stderr)
+
     def test_xdg_workspace_hygiene_and_git_subprocess_env_isolation(self) -> None:
         real_git = shutil.which("git")
         assert real_git is not None
@@ -1558,23 +1613,7 @@ print(json.dumps({{
 
             shim_bin = root / "shim_bin"
             shim_bin.mkdir()
-            _create_mock_bin(
-                shim_bin,
-                "codex",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0")
-    sys.exit(0)
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-git-env-sid"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat app.py"}}}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-                shebang=f"#!{sys.executable}",
-            )
+            _install_fake_clis(shim_bin, shebang=f"#!{sys.executable}")
             git_env_log = root / "git_env.jsonl"
             _create_mock_bin(
                 shim_bin,
@@ -1936,59 +1975,9 @@ class RunReviewMatrixIntegrationTests(unittest.TestCase):
             cache = root / "cache"
             invocations_log = root / "invocations.jsonl"
 
-            _create_mock_bin(
+            _install_fake_clis(
                 bin_dir,
-                "codex",
-                f"""
-import json, os, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0")
-    sys.exit(0)
-stdin_data = sys.stdin.read()
-with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"reviewer": "codex", "argv": sys.argv, "stdin": stdin_data, "env": dict(os.environ)}}) + "\\n")
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-int-sid"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat a.py"}}}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-                shebang=f"#!{sys.executable}",
-            )
-            _create_mock_bin(
-                bin_dir,
-                "claude",
-                f"""
-import json, os, sys
-if "--version" in sys.argv:
-    print("2.1.335")
-    sys.exit(0)
-stdin_data = sys.stdin.read()
-with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"reviewer": "claude", "argv": sys.argv, "stdin": stdin_data, "env": dict(os.environ)}}) + "\\n")
-print(json.dumps({{
-    "type": "result", "subtype": "success", "is_error": False,
-    "session_id": "claude-int-sid", "result": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
-                shebang=f"#!{sys.executable}",
-            )
-            _create_mock_bin(
-                bin_dir,
-                "agy",
-                f"""
-import json, os, sys
-if "--version" in sys.argv:
-    print("1.6.3")
-    sys.exit(0)
-stdin_data = sys.stdin.read()
-with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{"reviewer": "agy", "argv": sys.argv, "stdin": stdin_data, "env": dict(os.environ)}}) + "\\n")
-print(json.dumps({{
-    "status": "SUCCESS", "conversation_id": "agy-int-sid",
-    "response": {VALID_FIVE_SECTION_REVIEW!r}
-}}))
-""",
+                invocation_log=invocations_log,
                 shebang=f"#!{sys.executable}",
             )
 
@@ -2022,7 +2011,7 @@ print(json.dumps({{
             self.assertEqual(codex_out.name, "codex")
             self.assertEqual(codex_out.payload_file, "payload.md")
             self.assertEqual(codex_out.repo_verification, "observed_tool_read")
-            self.assertEqual(codex_out.session_id, "codex-int-sid")
+            self.assertEqual(codex_out.session_id, "codex-sid-1")
             codex_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
             self.assertEqual(codex_inv["reviewer"], "codex")
             self.assertIn("-s", codex_inv["argv"])
@@ -2054,7 +2043,7 @@ print(json.dumps({{
             claude_out = res_claude.outcomes[0]
             self.assertEqual(claude_out.name, "claude")
             self.assertEqual(claude_out.payload_file, "payload.md")
-            self.assertEqual(claude_out.session_id, "claude-int-sid")
+            self.assertEqual(claude_out.session_id, "claude-sid-1")
             claude_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
             self.assertEqual(claude_inv["reviewer"], "claude")
             self.assertIn("--setting-sources", claude_inv["argv"])
@@ -2104,7 +2093,7 @@ print(json.dumps({{
             agy_out = res_agy.outcomes[0]
             self.assertEqual(agy_out.name, "agy")
             self.assertEqual(agy_out.payload_file, "payload-agy.md")
-            self.assertEqual(agy_out.session_id, "agy-int-sid")
+            self.assertEqual(agy_out.session_id, "agy-sid-1")
             agy_inv = json.loads(invocations_log.read_text(encoding="utf-8").splitlines()[-1])
             self.assertEqual(agy_inv["reviewer"], "agy")
             self.assertEqual(agy_inv["stdin"], "")

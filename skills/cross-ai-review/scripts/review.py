@@ -180,17 +180,15 @@ def detect_host(explicit_host: str, env: Mapping[str, str]) -> str:
 
 def _resolve_home_dir(env: Mapping[str, str] | None = None) -> Path | None:
     """Resolve user home directory from explicit env['HOME'], falling back to Path.home() only when env is None."""
+    effective_env = os.environ if env is None else env
+    home_raw = effective_env.get("HOME", "")
+    if home_raw.strip():
+        return Path(home_raw)
     if env is None:
-        home_raw = os.environ.get("HOME", "")
-        if home_raw.strip():
-            return Path(home_raw)
         try:
             return Path.home()
         except RuntimeError:
             return None
-    home_raw = env.get("HOME", "")
-    if home_raw.strip():
-        return Path(home_raw)
     return None
 
 
@@ -4246,7 +4244,7 @@ class _PreparedReview:
     timeout: int
     focus: str
     source_request: ReviewRequest
-    source_env: Mapping[str, str]
+    source_env: Mapping[str, str] | None
 
 
 def _parse_explicit_reviewers(raw: str) -> list[str]:
@@ -4325,19 +4323,24 @@ def _validate_review_request_shape(request: ReviewRequest) -> None:
         raise ReviewError("--resume requires a non-empty value.")
 
 
-def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _PreparedReview:
+def _preflight_review(
+    request: ReviewRequest,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> _PreparedReview:
     """Validate all input-independent Review Run rules before reading proposal input."""
     _validate_review_request_shape(request)
+    effective_env = os.environ if env is None else env
     cache_dir: Path | str = (
         request.cache_dir
         if request.cache_dir is not None
-        else (env.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review")
+        else (effective_env.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review")
     )
     archive = ReviewArchive.open(request.cwd, cache_dir, env=env)
     resolved_cwd = archive.cwd
     resolved_cache = archive.root
 
-    host = detect_host(request.host, env)
+    host = detect_host(request.host, effective_env)
     is_resume = request.resume is not None
     is_auto_routed = False
     parent: ResumeParent | None = None
@@ -4504,7 +4507,6 @@ def run_review(
     _lifecycle: _InvocationLifecycle | None = None,
 ) -> ReviewRunResult:
     """Execute a new or resumed Review Run programmatically without stdin/stdout/signal side effects."""
-    effective_env = os.environ if env is None else env
     if _lifecycle is None:
         lifecycle = _InvocationLifecycle(cancel_event=cancel_event)
     else:
@@ -4515,11 +4517,11 @@ def run_review(
         lifecycle = _lifecycle
 
     if _prepared is None:
-        prepared = _preflight_review(request, env=effective_env)
+        prepared = _preflight_review(request, env=env)
     else:
         if not isinstance(_prepared, _PreparedReview):
             raise ReviewError("_prepared must be produced by _preflight_review().")
-        if replace(request, proposal="") != _prepared.source_request or effective_env is not _prepared.source_env:
+        if replace(request, proposal="") != _prepared.source_request or env is not _prepared.source_env:
             raise ReviewError("_prepared does not match the supplied ReviewRequest/env.")
         prepared = _prepared
 
@@ -4529,7 +4531,7 @@ def run_review(
     git_coverage: dict[str, Any] | None = None
     git_snapshot = ""
     if prepared.mode == "code" and not prepared.is_resume:
-        git_snapshot, git_coverage = collect_git_snapshot(prepared.archive.cwd, env=effective_env)
+        git_snapshot, git_coverage = collect_git_snapshot(prepared.archive.cwd, env=env)
 
     assembled_prompt = assemble_prompt(
         mode=prepared.mode,
@@ -4677,7 +4679,7 @@ def format_reviewer_probes_text(report: ReviewerProbeReport) -> str:
 def _probe_single_reviewer(
     name: str,
     attestation: Any,
-    env: Mapping[str, str],
+    env: Mapping[str, str] | None,
 ) -> ReviewerProbeResult:
     """Discover one Reviewer binary, probe its isolated version, and classify Attestation."""
     passed = _extract_passed_attestation(attestation)
@@ -4739,11 +4741,10 @@ def _probe_single_reviewer(
 
 def probe_reviewers(cache_dir: Path | str, *, env: Mapping[str, str] | None = None) -> ReviewerProbeReport:
     """Probe all Reviewer CLIs and Attestations read-only without --cwd checks or archive writes."""
-    effective_env = os.environ if env is None else env
-    archive = ReviewArchive.open_readonly(cache_dir, env=effective_env)
+    archive = ReviewArchive.open_readonly(cache_dir, env=env)
     attestations = archive.load_attestations()
     results = tuple(
-        _probe_single_reviewer(name, attestations.get(name), effective_env)
+        _probe_single_reviewer(name, attestations.get(name), env)
         for name in VALID_BACKENDS
     )
     return ReviewerProbeReport(cache_dir=archive.root, reviewers=results)
@@ -4823,8 +4824,7 @@ def format_markdown_report(run: ArchivedRun) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _build_arg_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParser:
-    effective_env = os.environ if env is None else env
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cross-AI read-only plan/code review runner.")
     parser.add_argument("--reviewer", default="auto", help="codex, claude, agy, comma-list, auto, or all (with --resume).")
     parser.add_argument("--host", default="auto", help="Explicit host (agy, claude, codex).")
@@ -4856,7 +4856,7 @@ def _build_arg_parser(env: Mapping[str, str] | None = None) -> argparse.Argument
     parser.add_argument("--keep-days", type=int, default=30, help="Retention window in days for --prune.")
     parser.add_argument(
         "--cache-dir",
-        default=effective_env.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review",
+        default=os.environ.get("CROSS_AI_REVIEW_CACHE_DIR") or "~/.cache/cross-ai-review",
         help="Archive root directory (must stay outside target Git repository).",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON summary to stdout.")
@@ -4941,8 +4941,7 @@ def _build_review_request_from_args(
 
 
 def main(argv: list[str] | None = None) -> int:
-    cli_env = os.environ
-    parser = _build_arg_parser(cli_env)
+    parser = _build_arg_parser()
     args = parser.parse_args(argv)
     cli = resolve_cli_mode(args)
 
@@ -4950,7 +4949,7 @@ def main(argv: list[str] | None = None) -> int:
         raise ReviewError("--timeout must be greater than 0.")
 
     if cli.mode == "list":
-        archive = ReviewArchive.open_readonly(args.cache_dir, env=cli_env)
+        archive = ReviewArchive.open_readonly(args.cache_dir)
         shown = archive.list_runs(limit=args.limit)
         if args.json:
             print(json.dumps(shown, ensure_ascii=False, indent=2))
@@ -4973,7 +4972,7 @@ def main(argv: list[str] | None = None) -> int:
     if cli.mode == "show":
         if cli.target is None:
             raise ReviewError("--show requires a non-empty value.")
-        archive = ReviewArchive.open_readonly(args.cache_dir, env=cli_env)
+        archive = ReviewArchive.open_readonly(args.cache_dir)
         archived = archive.load_run(cli.target)
         if args.json:
             print(json.dumps(format_json_report(archived, include_archive_dir=False), ensure_ascii=False, indent=2))
@@ -4982,7 +4981,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cli.mode == "check_backends":
-        report = probe_reviewers(args.cache_dir, env=cli_env)
+        report = probe_reviewers(args.cache_dir)
         if args.json:
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         else:
@@ -4990,7 +4989,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cli.mode == "prune":
-        archive = ReviewArchive.open(args.cwd, args.cache_dir, env=cli_env)
+        archive = ReviewArchive.open(args.cwd, args.cache_dir)
         result = archive.prune(args.keep_days)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -5005,13 +5004,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     base_request = _build_review_request_from_args(args, cli)
-    prepared = _preflight_review(base_request, env=cli_env)
-    proposal_text = read_proposal_input(args.input_file, env=cli_env)
+    prepared = _preflight_review(base_request)
+    proposal_text = read_proposal_input(args.input_file)
     request = replace(base_request, proposal=proposal_text)
 
     lifecycle = _InvocationLifecycle()
     with lifecycle.install_signal_handlers():
-        run_result = run_review(request, env=cli_env, _prepared=prepared, _lifecycle=lifecycle)
+        run_result = run_review(request, _prepared=prepared, _lifecycle=lifecycle)
 
     if args.json:
         print(

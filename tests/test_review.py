@@ -1805,7 +1805,7 @@ mod.ReviewArchive.record_attestation({str(cache)!r}, "claude", "2.1.335", "/bin/
             loaded = review.ReviewArchive.open_readonly(cache).load_attestations()
             self.assertEqual(set(loaded), {"codex", "claude", "agy"})
 
-    def test_cli_lazy_write_init_and_nested_git_fail_fast(self) -> None:
+    def test_write_init_is_lazy_and_nested_git_fails_fast(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bin_dir = root / "bin"
@@ -1870,7 +1870,7 @@ print(json.dumps({{"type": "turn.completed"}}))
 
             res_ok = review.run_review(
                 review.ReviewRequest(
-                    proposal="CLI plan",
+                    proposal="Write plan",
                     cwd=work,
                     cache_dir=cli_cache,
                     reviewer="codex",
@@ -1895,7 +1895,7 @@ print(json.dumps({{"type": "turn.completed"}}))
                     with self.assertRaises(review.ReviewError) as ctx:
                         review.run_review(
                             review.ReviewRequest(
-                                proposal="CLI plan",
+                                proposal="Write plan",
                                 cwd=work,
                                 cache_dir=sym_cache,
                                 reviewer="codex",
@@ -2288,7 +2288,7 @@ class ActiveRunTests(unittest.TestCase):
                 ids_after_race = [item["run_id"] for item in review.ReviewArchive.open_readonly(cache).list_runs()]
                 self.assertEqual(ids_after_race.count(active_dup.run_id), 1)
 
-    def test_cli_fresh_and_resume_runs_protect_run_lock_and_conditional_latest(self) -> None:
+    def test_run_review_fresh_and_resume_runs_protect_run_lock_and_conditional_latest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bin_dir = root / "bin"
