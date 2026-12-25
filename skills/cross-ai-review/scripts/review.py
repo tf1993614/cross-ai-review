@@ -185,7 +185,7 @@ def resolve_binary(name: str, env: Mapping[str, str] | None = None) -> Path | No
             ]
             for _, candidate in sorted(candidates, key=lambda item: item[0], reverse=True):
                 if os.access(candidate, os.X_OK):
-                    return Path(os.path.realpath(candidate))
+                    return Path(os.path.realpath(candidate.parent)) / candidate.name
 
     local_bin = Path.home() / ".local" / "bin" / name
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
@@ -218,8 +218,16 @@ def build_child_env(backend: str, bin_path: Path, base_env: Mapping[str, str] | 
     return env
 
 
-def get_cli_version(backend: str, bin_path: Path, child_env: dict[str, str]) -> str:
-    """Query `<backend> --version` cleanly; returns single-line version string."""
+def _first_nonempty_line(text: str) -> str | None:
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def get_cli_version(backend: str, bin_path: Path, child_env: Mapping[str, str]) -> str:
+    """Query `<backend> --version` cleanly; fail fast on non-zero exit or empty output."""
     try:
         proc = subprocess.run(
             [str(bin_path), "--version"],
@@ -227,13 +235,41 @@ def get_cli_version(backend: str, bin_path: Path, child_env: dict[str, str]) -> 
             text=True,
             timeout=10,
             stdin=subprocess.DEVNULL,
-            env=child_env,
+            env=dict(child_env),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ReviewError(f"Failed to query {backend} --version: {exc}") from exc
-    out = (proc.stdout or proc.stderr or "").strip().splitlines()
-    return out[0].strip() if out else "unknown"
+    if proc.returncode != 0:
+        detail = _first_nonempty_line(proc.stderr or "") or _first_nonempty_line(proc.stdout or "")
+        suffix = f": {detail}" if detail else "."
+        raise ReviewError(f"Failed to query {backend} --version (exit code {proc.returncode}){suffix}")
+    version_line = _first_nonempty_line(proc.stdout or "") or _first_nonempty_line(proc.stderr or "")
+    if version_line is None:
+        raise ReviewError(f"Failed to query {backend} --version: empty version output.")
+    return version_line
+
+
+def _extract_passed_attestation(att: Any) -> tuple[str, str | None] | None:
+    """Return (cli_version, verified_at) if att is a passed Attestation record."""
+    if not isinstance(att, dict) or att.get("smoke_passed") is not True:
+        return None
+    ver = att.get("cli_version")
+    if not isinstance(ver, str) or not ver.strip():
+        return None
+    verified_at_raw = att.get("verified_at")
+    verified_at = (
+        verified_at_raw.strip()
+        if isinstance(verified_at_raw, str) and verified_at_raw.strip()
+        else None
+    )
+    return ver.strip(), verified_at
+
+
+def _is_matching_attestation(att: Any, cli_version: str) -> bool:
+    """Return True when att records a passed smoke check for the exact cli_version."""
+    extracted = _extract_passed_attestation(att)
+    return extracted is not None and extracted[0] == cli_version
 
 
 # ---------------------------------------------------------------------------
@@ -1126,6 +1162,7 @@ class _ReviewerRunContext:
     is_resume: bool
     raw_file: str
     stderr_file: str
+    payload_file: str
     response_file: str
 
 
@@ -1186,6 +1223,7 @@ def _build_reviewer_outcome(
         session_id=parsed.session_id,
         duration_sec=duration_sec,
         exit_code=exit_code,
+        payload_file=ctx.payload_file,
         response_file=saved_resp_name,
         raw_file=ctx.raw_file,
         stderr_file=ctx.stderr_file,
@@ -1229,7 +1267,7 @@ def _execute_reviewer_process(
         raw_fh = active_run.open_binary_writer(ctx.raw_file)
         err_fh = active_run.open_binary_writer(ctx.stderr_file)
         if uses_stdin_file:
-            stdin_fh = active_run.open_binary_reader("payload.md")
+            stdin_fh = active_run.open_binary_reader(ctx.payload_file)
             stdin_arg: Any = stdin_fh
         else:
             stdin_arg = subprocess.DEVNULL
@@ -1335,6 +1373,11 @@ def run_single_reviewer(
     raw_name = f"raw-{reviewer}.{raw_ext}"
     stderr_name = f"stderr-{reviewer}.log"
     out_msg_name = f"last-{reviewer}.md"
+    effective_prompt = adapter.format_prompt(assembled_prompt)
+    payload_name = "payload.md"
+    if effective_prompt != assembled_prompt:
+        payload_name = f"payload-{reviewer}.md"
+        active_run.write_text(payload_name, effective_prompt)
     ctx = _ReviewerRunContext(
         reviewer=reviewer,
         requested_model=model,
@@ -1347,6 +1390,7 @@ def run_single_reviewer(
         is_resume=is_resume,
         raw_file=raw_name,
         stderr_file=stderr_name,
+        payload_file=payload_name,
         response_file=f"response-{reviewer}.md",
     )
     raw_path = active_run.artifact_path(raw_name)
@@ -3615,6 +3659,7 @@ class ReviewerOutcome:
     session_id: str | None
     duration_sec: float
     exit_code: int
+    payload_file: str
     response_file: str | None
     raw_file: str
     stderr_file: str
@@ -3640,6 +3685,7 @@ class ReviewerOutcome:
             "session_id": self.session_id,
             "duration_sec": self.duration_sec,
             "exit_code": self.exit_code,
+            "payload_file": self.payload_file,
             "response_file": self.response_file,
             "raw_file": self.raw_file,
             "stderr_file": self.stderr_file,
@@ -3819,6 +3865,7 @@ def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _Pre
 
     host = detect_host(request.host, env)
     is_resume = request.resume is not None
+    is_auto_routed = False
     parent: ResumeParent | None = None
 
     if is_resume:
@@ -3888,10 +3935,11 @@ def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _Pre
     else:
         mode = request.mode or "plan"
         isolated = bool(request.isolated) if request.isolated is not None else False
-        req_raw = request.reviewer.strip() or "auto"
+        req_raw = request.reviewer.strip()
+        is_auto_routed = req_raw in ("", "auto")
         if req_raw == "all":
             raise ReviewError("--reviewer all is only valid with --resume.")
-        if req_raw == "auto":
+        if is_auto_routed:
             if host not in AUTO_ROUTE_MAP:
                 raise ReviewError("Cannot use --reviewer auto without a known --host. Pass --host <agy|claude|codex> or --reviewer <name>.")
             selected_reviewers = [AUTO_ROUTE_MAP[host]]
@@ -3927,11 +3975,8 @@ def _preflight_review(request: ReviewRequest, *, env: Mapping[str, str]) -> _Pre
             raise ReviewError(f"CLI binary for {rname!r} not found in PATH or standard install paths.")
         child_env = build_child_env(rname, bin_path, env)
         cli_version = get_cli_version(rname, bin_path, child_env)
-        att = attestations.get(rname)
-        smoke_attested = bool(
-            isinstance(att, dict) and att.get("smoke_passed") is True and att.get("cli_version") == cli_version
-        )
-        if not is_resume and request.reviewer.strip() == "auto" and not smoke_attested:
+        smoke_attested = _is_matching_attestation(attestations.get(rname), cli_version)
+        if is_auto_routed and not smoke_attested:
             raise ReviewError(
                 f"Auto-selected backend {rname!r} ({cli_version}) has no matching live smoke attestation in "
                 f"{resolved_cache / 'verified_backends.json'}. Run `python3 ~/cross-ai-review/tests/smoke_test.py --backends {rname}` "
@@ -4083,6 +4128,153 @@ def run_review(
     )
 
 
+@dataclass(frozen=True)
+class ReviewerProbeResult:
+    """Structured discovery, isolated version probe, and Attestation status for one Reviewer."""
+
+    name: str
+    status: Literal["attested", "stale", "unattested", "missing", "probe_error"]
+    found: bool
+    binary_path: str | None
+    cli_version: str | None
+    smoke_attested: bool
+    attested_version: str | None
+    verified_at: str | None
+    error: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize probe outcome plus formatted text summary."""
+        return {
+            "name": self.name,
+            "status": self.status,
+            "found": self.found,
+            "binary_path": self.binary_path,
+            "cli_version": self.cli_version,
+            "smoke_attested": self.smoke_attested,
+            "attested_version": self.attested_version,
+            "verified_at": self.verified_at,
+            "error": self.error,
+            "summary": format_reviewer_probe_line(self),
+        }
+
+
+@dataclass(frozen=True)
+class ReviewerProbeReport:
+    """Read-only probe report across all configured Reviewers."""
+
+    cache_dir: Path
+    reviewers: tuple[ReviewerProbeResult, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize full backend probe report for --check-backends --json."""
+        return {
+            "cache_dir": str(self.cache_dir),
+            "attestation_file": str(self.cache_dir / "verified_backends.json"),
+            "reviewers": [r.to_dict() for r in self.reviewers],
+        }
+
+
+def format_reviewer_probe_line(probe: ReviewerProbeResult) -> str:
+    """Format a single Reviewer probe result into canonical human-readable text."""
+    if probe.status == "missing":
+        return f"MISSING: {probe.name} CLI not found"
+    if probe.status == "probe_error":
+        return f"{probe.name}: {probe.binary_path} | version=ERROR | PROBE_ERROR ({probe.error})"
+    if probe.status == "attested":
+        return (
+            f"{probe.name}: {probe.binary_path} | version={probe.cli_version} | "
+            f"ATTESTED ({probe.verified_at or 'unknown'})"
+        )
+    if probe.status == "stale":
+        return (
+            f"{probe.name}: {probe.binary_path} | version={probe.cli_version} | "
+            f"STALE_ATTESTATION (attested {probe.attested_version}, current {probe.cli_version})"
+        )
+    return f"{probe.name}: {probe.binary_path} | version={probe.cli_version} | UNATTESTED (run smoke_test.py)"
+
+
+def format_reviewer_probes_text(report: ReviewerProbeReport) -> str:
+    """Render all Reviewer probe summaries as newline-terminated text."""
+    if not report.reviewers:
+        return ""
+    return "\n".join(format_reviewer_probe_line(r) for r in report.reviewers) + "\n"
+
+
+def _probe_single_reviewer(
+    name: str,
+    attestation: Any,
+    env: Mapping[str, str],
+) -> ReviewerProbeResult:
+    """Discover one Reviewer binary, probe its isolated version, and classify Attestation."""
+    passed = _extract_passed_attestation(attestation)
+    attested_version = passed[0] if passed is not None else None
+    verified_at = passed[1] if passed is not None else None
+
+    bin_path = resolve_binary(name, env)
+    if bin_path is None:
+        return ReviewerProbeResult(
+            name=name,
+            status="missing",
+            found=False,
+            binary_path=None,
+            cli_version=None,
+            smoke_attested=False,
+            attested_version=attested_version,
+            verified_at=verified_at,
+            error=None,
+        )
+
+    child_env = build_child_env(name, bin_path, env)
+    try:
+        cli_version = get_cli_version(name, bin_path, child_env)
+    except ReviewError as exc:
+        return ReviewerProbeResult(
+            name=name,
+            status="probe_error",
+            found=True,
+            binary_path=str(bin_path),
+            cli_version=None,
+            smoke_attested=False,
+            attested_version=attested_version,
+            verified_at=verified_at,
+            error=str(exc),
+        )
+
+    if attested_version is not None and attested_version == cli_version:
+        status: Literal["attested", "stale", "unattested"] = "attested"
+        smoke_attested = True
+    elif attested_version is not None:
+        status = "stale"
+        smoke_attested = False
+    else:
+        status = "unattested"
+        smoke_attested = False
+
+    return ReviewerProbeResult(
+        name=name,
+        status=status,
+        found=True,
+        binary_path=str(bin_path),
+        cli_version=cli_version,
+        smoke_attested=smoke_attested,
+        attested_version=attested_version,
+        verified_at=verified_at,
+        error=None,
+    )
+
+
+def probe_reviewers(cache_dir: Path | str, *, env: Mapping[str, str] | None = None) -> ReviewerProbeReport:
+    """Probe all Reviewer CLIs and Attestations read-only without --cwd checks or archive writes."""
+    effective_env = os.environ if env is None else env
+    archive = ReviewArchive.open_readonly(cache_dir)
+    attestations = archive.load_attestations()
+    results = tuple(
+        _probe_single_reviewer(name, attestations.get(name), effective_env)
+        for name in VALID_BACKENDS
+    )
+    return ReviewerProbeReport(cache_dir=archive.root, reviewers=results)
+
+
 # ---------------------------------------------------------------------------
 # Argument Parsing & Orchestration
 # ---------------------------------------------------------------------------
@@ -4180,6 +4372,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=20, help="Max runs printed by --list.")
     parser.add_argument("--show", default=None, help="Show archived run details ('latest' or '<run_id>').")
     parser.add_argument("--prune", action="store_true", help="Delete expired archived runs older than --keep-days.")
+    parser.add_argument(
+        "--check-backends",
+        action="store_true",
+        help="Probe installed Reviewer CLIs, isolated versions, and Attestations (read-only).",
+    )
     parser.add_argument("--keep-days", type=int, default=30, help="Retention window in days for --prune.")
     parser.add_argument(
         "--cache-dir",
@@ -4211,6 +4408,7 @@ CLI_MODE_FLAGS: tuple[_CliModeSpec, ...] = (
     _CliModeSpec("--show", "show", "show"),
     _CliModeSpec("--prune", "prune", "prune"),
     _CliModeSpec("--resume", "resume", "resume"),
+    _CliModeSpec("--check-backends", "check_backends", "check_backends"),
 )
 
 
@@ -4304,6 +4502,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(format_json_report(archived, include_archive_dir=False), ensure_ascii=False, indent=2))
         else:
             print(format_markdown_report(archived), end="")
+        return 0
+
+    if cli.mode == "check_backends":
+        report = probe_reviewers(args.cache_dir, env=os.environ)
+        if args.json:
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(format_reviewer_probes_text(report), end="")
         return 0
 
     if cli.mode == "prune":

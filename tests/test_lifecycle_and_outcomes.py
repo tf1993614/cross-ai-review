@@ -840,6 +840,7 @@ class UnifiedOutcomePipelineTests(unittest.TestCase):
             "session_id",
             "duration_sec",
             "exit_code",
+            "payload_file",
             "response_file",
             "raw_file",
             "stderr_file",
@@ -882,6 +883,7 @@ class UnifiedOutcomePipelineTests(unittest.TestCase):
         self.assertIsNone(outcome.isolated)
         self.assertEqual(outcome.cli_version, "codex-cli 0.179.0")
         self.assertTrue(outcome.smoke_attested)
+        self.assertEqual(outcome.payload_file, "payload.md")
         self.assertEqual(outcome.response_file, expected_response_file)
         self.assertEqual(outcome.raw_file, "raw-codex.jsonl")
         self.assertEqual(outcome.stderr_file, "stderr-codex.log")

@@ -75,28 +75,6 @@ resolve_path() {
   python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
 }
 
-find_codex_bin() {
-  if command -v codex >/dev/null 2>&1; then
-    command -v codex
-    return 0
-  fi
-  python3 - <<'PY'
-import os, re
-from pathlib import Path
-nvm = Path.home() / ".nvm" / "versions" / "node"
-if nvm.is_dir():
-    cands = []
-    for d in nvm.iterdir():
-        b = d / "bin" / "codex"
-        if b.is_file() and os.access(b, os.X_OK):
-            nums = tuple(int(x) for x in re.findall(r"\d+", d.name)) or (0,)
-            cands.append((nums, str(b)))
-    if cands:
-        cands.sort(reverse=True)
-        print(cands[0][1])
-PY
-}
-
 do_install() {
   local src_real
   src_real="$(resolve_path "$SKILL_SRC")"
@@ -156,6 +134,9 @@ do_uninstall() {
 
 do_check() {
   local failures=0
+  local py_ok=0
+  local codex_bin=""
+  local claude_bin=""
   local src_real
   src_real="$(resolve_path "$SKILL_SRC")"
 
@@ -183,6 +164,7 @@ do_check() {
     py_ver="$(python3 --version 2>&1)"
     if python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
       echo "OK: $py_ver"
+      py_ok=1
     else
       echo "FAIL: $py_ver (requires Python >= 3.11)" >&2
       failures=$((failures + 1))
@@ -201,47 +183,58 @@ do_check() {
 
   echo ""
   echo "=== Reviewer CLIs & Version Attestations ==="
-  local codex_bin claude_bin agy_bin
-  codex_bin="$(find_codex_bin || true)"
-  claude_bin="$(command -v claude || true)"
-  agy_bin="$(command -v agy || true)"
+  if [ "$py_ok" -eq 1 ]; then
+    local probe_json=""
+    if probe_json="$(python3 "$SKILL_SRC/scripts/review.py" --check-backends --cache-dir "$CACHE_DIR" --json)"; then
+      if python3 - "$probe_json" <<'PY'
+import json
+import sys
 
-  python3 - "$CACHE_DIR" "$codex_bin" "$claude_bin" "$agy_bin" <<'PY'
-import json, subprocess, sys
-from pathlib import Path
+try:
+    data = json.loads(sys.argv[1])
+except json.JSONDecodeError as exc:
+    sys.stderr.write(f"FAIL: Invalid JSON from --check-backends: {exc}\n")
+    sys.exit(1)
 
-cache_dir = Path(sys.argv[1]).expanduser()
-attest_file = cache_dir / "verified_backends.json"
-attest = {}
-if attest_file.is_file():
-    try:
-        attest = json.loads(attest_file.read_text(encoding="utf-8"))
-    except Exception:
-        attest = {}
+reviewers = data.get("reviewers") if isinstance(data, dict) else None
+if not isinstance(reviewers, list):
+    sys.stderr.write("FAIL: Invalid --check-backends payload: missing reviewers list.\n")
+    sys.exit(1)
 
-for name, bpath in (("codex", sys.argv[2]), ("claude", sys.argv[3]), ("agy", sys.argv[4])):
-    if not bpath:
-        print(f"MISSING: {name} CLI not found")
-        continue
-    try:
-        out = subprocess.run([bpath, "--version"], capture_output=True, text=True, timeout=10, check=False)
-        ver = (out.stdout or out.stderr or "").strip().splitlines()[0].strip()
-    except Exception as exc:
-        ver = f"error: {exc}"
-    rec = attest.get(name) if isinstance(attest, dict) else None
-    if isinstance(rec, dict) and rec.get("smoke_passed") is True and rec.get("cli_version") == ver:
-        status = f"ATTESTED ({rec.get('verified_at')})"
-    elif isinstance(rec, dict) and rec.get("smoke_passed") is True:
-        status = f"STALE_ATTESTATION (attested {rec.get('cli_version')}, current {ver})"
-    else:
-        status = "UNATTESTED (run smoke_test.py)"
-    print(f"{name}: {bpath} | version={ver} | {status}")
+for rec in reviewers:
+    if isinstance(rec, dict) and isinstance(rec.get("summary"), str):
+        print(rec["summary"])
 PY
+      then
+        {
+          IFS= read -r -d '' codex_bin || true
+          IFS= read -r -d '' claude_bin || true
+        } < <(python3 - "$probe_json" <<'PY'
+import json
+import sys
+
+data = json.loads(sys.argv[1])
+by_name = {
+    rec["name"]: rec.get("binary_path") or ""
+    for rec in data.get("reviewers", [])
+    if isinstance(rec, dict) and isinstance(rec.get("name"), str)
+}
+sys.stdout.write(f"{by_name.get('codex', '')}\0{by_name.get('claude', '')}\0")
+PY
+        )
+      else
+        failures=$((failures + 1))
+      fi
+    else
+      echo "FAIL: review.py --check-backends failed" >&2
+      failures=$((failures + 1))
+    fi
+  fi
 
   if [ -n "$claude_bin" ]; then
-    local auth_out
-    auth_out="$("$claude_bin" auth status 2>&1 || true)"
-    echo "claude auth status: $(echo "$auth_out" | tr '\n' ' ' | sed 's/  */ /g')"
+    local auth_out=""
+    auth_out="$(unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; PATH="$(dirname "$claude_bin")${PATH:+:$PATH}" "$claude_bin" auth status 2>&1 || true)"
+    echo "claude auth status: $(printf '%s\n' "$auth_out" | tr '\n' ' ' | sed 's/  */ /g')"
   fi
 
   echo ""
@@ -258,9 +251,9 @@ PY
     echo "Antigravity global MCP config: empty/absent"
   fi
   if [ -n "$codex_bin" ]; then
-    local mcp_out
-    mcp_out="$("$codex_bin" mcp list 2>&1 || true)"
-    echo "Codex MCP list: $(echo "$mcp_out" | head -n 2 | tr '\n' ' ')"
+    local mcp_out=""
+    mcp_out="$(PATH="$(dirname "$codex_bin")${PATH:+:$PATH}" "$codex_bin" mcp list 2>&1 || true)"
+    echo "Codex MCP list: $(printf '%s\n' "$mcp_out" | sed -n '1,2p' | tr '\n' ' ')"
   fi
 
   if [ "$failures" -gt 0 ]; then

@@ -1031,6 +1031,7 @@ class CliModeExclusivityTests(unittest.TestCase):
             ["--show", "latest"],
             ["--prune"],
             ["--resume", "latest"],
+            ["--check-backends"],
         )
         combos: list[list[str]] = [a + b for a, b in itertools.combinations(mode_args, 2)]
         combos.append([arg for group in mode_args for arg in group])
@@ -1067,7 +1068,12 @@ class CliModeExclusivityTests(unittest.TestCase):
             self._assert_main_fails_without_fs(
                 root,
                 "conflict_empty",
-                [["--list", "--show", ""], ["--prune", "--resume", ""]],
+                [
+                    ["--list", "--show", ""],
+                    ["--prune", "--resume", ""],
+                    ["--check-backends", "--show", ""],
+                    ["--check-backends", "--resume", ""],
+                ],
                 "Conflicting",
             )
             self._assert_main_fails_without_fs(
@@ -1110,7 +1116,7 @@ class InstallerModeAndPermissionTests(unittest.TestCase):
         scripts_dir.mkdir(parents=True)
         (skill_src / "SKILL.md").write_text("---\nname: cross-ai-review\n---\n", encoding="utf-8")
         tmp_review_py = scripts_dir / "review.py"
-        tmp_review_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        shutil.copy2(REVIEW_PY, tmp_review_py)
         os.chmod(tmp_review_py, 0o755)
         return tmp_install, skill_src, tmp_review_py, env
 
