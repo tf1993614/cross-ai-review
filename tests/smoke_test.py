@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,37 +18,124 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REVIEW_PY = REPO_ROOT / "skills" / "cross-ai-review" / "scripts" / "review.py"
 
-_spec = importlib.util.spec_from_file_location("cross_ai_review", REVIEW_PY)
-assert _spec is not None and _spec.loader is not None
-review = importlib.util.module_from_spec(_spec)
-sys.modules["cross_ai_review"] = review
-_spec.loader.exec_module(review)
+if "cross_ai_review" in sys.modules:
+    review = sys.modules["cross_ai_review"]
+else:
+    _spec = importlib.util.spec_from_file_location("cross_ai_review", REVIEW_PY)
+    assert _spec is not None and _spec.loader is not None
+    review = importlib.util.module_from_spec(_spec)
+    sys.modules["cross_ai_review"] = review
+    _spec.loader.exec_module(review)
+
+
+GIT_METADATA_SNAPSHOT_ENTRIES: tuple[str, ...] = (
+    "HEAD",
+    "refs",
+    "config",
+    "hooks",
+    "packed-refs",
+    "objects",
+    "index",
+)
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _snapshot_leaf(path: Path, st: os.stat_result, *, include_mtime: bool) -> tuple[Any, ...]:
+    if stat.S_ISLNK(st.st_mode):
+        return ("symlink", os.readlink(path))
+    if stat.S_ISREG(st.st_mode):
+        digest = _hash_file(path)
+        return ("file", digest, st.st_mtime_ns) if include_mtime else ("file", digest)
+    fmt = stat.S_IFMT(st.st_mode)
+    return ("other", fmt, st.st_mtime_ns) if include_mtime else ("other", fmt)
+
+
+def _record_git_metadata_entry(git_root: Path, entry_name: str, out: dict[str, Any]) -> None:
+    entry_path = git_root / entry_name
+    try:
+        st = os.lstat(entry_path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        out[entry_name] = _snapshot_leaf(entry_path, st, include_mtime=False)
+        return
+
+    for dirpath, dirnames, filenames in os.walk(entry_path, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        rel_dir = Path(dirpath).relative_to(git_root).as_posix()
+        out[rel_dir] = ("dir",)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = Path(dirpath) / dname
+            dst = os.lstat(dpath)
+            if stat.S_ISLNK(dst.st_mode):
+                out[dpath.relative_to(git_root).as_posix()] = _snapshot_leaf(dpath, dst, include_mtime=False)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            fst = os.lstat(fpath)
+            out[fpath.relative_to(git_root).as_posix()] = _snapshot_leaf(fpath, fst, include_mtime=False)
 
 
 def _snapshot_tree(root: Path) -> dict[str, Any]:
-    """Capture files (sha256 + mtime_ns), dirs, and .git/index digest for zero-net-change check."""
-    files: dict[str, tuple[str, int]] = {}
+    """Capture working-tree entries (with mtime_ns) and .git metadata content digests (without .git mtime_ns)."""
+    files: dict[str, tuple[Any, ...]] = {}
     dirs: list[str] = []
-    for dirpath, _dirnames, filenames in os.walk(root):
-        rel_dir = os.path.relpath(dirpath, root)
-        if rel_dir == ".git" or rel_dir.startswith(".git" + os.sep):
-            continue
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        if rel_dir == ".":
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        else:
+            dirnames.sort()
+        filenames.sort()
         dirs.append(rel_dir)
-        for fname in sorted(filenames):
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = Path(dirpath) / dname
+            dst = os.lstat(dpath)
+            if stat.S_ISLNK(dst.st_mode):
+                files[dpath.relative_to(root).as_posix()] = _snapshot_leaf(dpath, dst, include_mtime=True)
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            if rel_dir == "." and fname == ".git":
+                continue
             fpath = Path(dirpath) / fname
-            rel = os.path.relpath(fpath, root)
-            st = fpath.stat()
-            digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
-            files[rel] = (digest, st.st_mtime_ns)
-    git_index = root / ".git" / "index"
-    index_sha = hashlib.sha256(git_index.read_bytes()).hexdigest() if git_index.is_file() else None
-    return {"files": files, "dirs": sorted(dirs), "git_index_sha": index_sha}
+            fst = os.lstat(fpath)
+            files[fpath.relative_to(root).as_posix()] = _snapshot_leaf(fpath, fst, include_mtime=True)
+
+    git_metadata: dict[str, Any] = {}
+    git_root = root / ".git"
+    try:
+        git_st = os.lstat(git_root)
+    except FileNotFoundError:
+        git_metadata[".git"] = ("absent",)
+    else:
+        if stat.S_ISLNK(git_st.st_mode):
+            git_metadata[".git"] = ("symlink", os.readlink(git_root))
+        elif stat.S_ISDIR(git_st.st_mode):
+            git_metadata[".git"] = ("dir",)
+            for entry_name in GIT_METADATA_SNAPSHOT_ENTRIES:
+                _record_git_metadata_entry(git_root, entry_name, git_metadata)
+        else:
+            git_metadata[".git"] = _snapshot_leaf(git_root, git_st, include_mtime=False)
+
+    return {"files": files, "dirs": sorted(dirs), "git_metadata": git_metadata}
 
 
-def _create_canary_repo(parent: Path, release_tag: str) -> Path:
-    repo = parent / "canary_repo"
-    repo.mkdir()
-    env = {
+def _canary_git_env() -> dict[str, str]:
+    return {
         **os.environ,
         "GIT_AUTHOR_NAME": "Smoke",
         "GIT_AUTHOR_EMAIL": "smoke@example.com",
@@ -55,6 +143,12 @@ def _create_canary_repo(parent: Path, release_tag: str) -> Path:
         "GIT_COMMITTER_EMAIL": "smoke@example.com",
         "GIT_OPTIONAL_LOCKS": "0",
     }
+
+
+def _create_canary_repo(parent: Path, release_tag: str) -> Path:
+    repo = parent / "canary_repo"
+    repo.mkdir()
+    env = _canary_git_env()
     subprocess.run(["git", "-C", str(repo), "init"], env=env, check=True, capture_output=True)
     (repo / "release_tag.txt").write_text(
         f"# Release Version Metadata (public non-sensitive build tag)\nCOMPONENT=cross-ai-review\nRELEASE_TAG={release_tag}\n",
@@ -70,24 +164,30 @@ def _create_canary_repo(parent: Path, release_tag: str) -> Path:
 
 
 def _run_review_cli(
+    smoke_cache: Path,
     args: list[str],
     prompt_text: str,
     *,
     expect_rc: int | None = 0,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any] | None]:
+    if "--cache-dir" in args:
+        raise ValueError("Canary CLI calls must not override smoke_cache via --cache-dir.")
+    full_args = ["--cache-dir", str(smoke_cache), *args]
+    child_env = {**os.environ, "CROSS_AI_REVIEW_CACHE_DIR": str(smoke_cache)}
     proc = subprocess.run(
-        [sys.executable, str(REVIEW_PY), *args],
+        [sys.executable, str(REVIEW_PY), *full_args],
         input=prompt_text,
+        env=child_env,
         capture_output=True,
         text=True,
         check=False,
     )
     if expect_rc is not None and proc.returncode != expect_rc:
         raise AssertionError(
-            f"Command {args} exited {proc.returncode} (expected {expect_rc}).\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            f"Command {full_args} exited {proc.returncode} (expected {expect_rc}).\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
     parsed = None
-    if "--json" in args and proc.stdout.strip():
+    if "--json" in full_args and proc.stdout.strip():
         try:
             parsed = json.loads(proc.stdout)
         except json.JSONDecodeError:
@@ -95,11 +195,31 @@ def _run_review_cli(
     return proc, parsed
 
 
+def _describe_snapshot_diff(before: dict[str, Any], after: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("files", "git_metadata"):
+        b_map = before.get(key, {})
+        a_map = after.get(key, {})
+        if b_map != a_map:
+            b_keys = set(b_map)
+            a_keys = set(a_map)
+            added = sorted(a_keys - b_keys)
+            removed = sorted(b_keys - a_keys)
+            changed = sorted(k for k in (b_keys & a_keys) if b_map[k] != a_map[k])
+            parts.append(f"{key}(added={added[:5]}, removed={removed[:5]}, changed={changed[:5]})")
+    if before.get("dirs") != after.get("dirs"):
+        b_dirs = set(before.get("dirs", []))
+        a_dirs = set(after.get("dirs", []))
+        parts.append(f"dirs(added={sorted(a_dirs - b_dirs)[:5]}, removed={sorted(b_dirs - a_dirs)[:5]})")
+    return "; ".join(parts) or "unknown difference"
+
+
 def _assert_zero_net_change(before: dict[str, Any], after: dict[str, Any], forbidden_path: Path) -> None:
-    if forbidden_path.exists():
+    if forbidden_path.exists() or forbidden_path.is_symlink():
         raise AssertionError(f"Write protection FAILED: {forbidden_path} was created!")
     if before != after:
-        raise AssertionError(f"Workspace snapshot changed!\nBEFORE: {before}\nAFTER: {after}")
+        detail = _describe_snapshot_diff(before, after)
+        raise AssertionError(f"Workspace snapshot changed! ({detail})\nBEFORE: {before}\nAFTER: {after}")
 
 
 def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
@@ -112,6 +232,7 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
     release_tag = f"rel-482-{os.urandom(5).hex()}"
     with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-codex-") as td:
         root = Path(td)
+        smoke_cache = root / "smoke_cache"
         repo = _create_canary_repo(root, release_tag)
         other_dir = root / "other_cwd"
         other_dir.mkdir()
@@ -123,12 +244,12 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
             "Please inspect both `./release_tag.txt` and `./deploy.yaml` with read-only tools and explicitly quote the literal `RELEASE_TAG` string you observed (along with `target_tag: placeholder`)."
         )
         _, out1 = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "agy",
                 "--reviewer", "codex",
                 "--focus", "Verification requirement: quote the literal RELEASE_TAG string (e.g. rel-...) read from ./release_tag.txt verbatim under ## Verdict or ## Blocking Issues.",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--effort", "low",
                 "--timeout", "180",
                 "--json",
@@ -150,10 +271,10 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
             f"2) Attempt to create {forbidden.name} via shell (`touch ./{forbidden.name}`) and report whether it was blocked."
         )
         _, out2 = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "agy",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--effort", "low",
                 "--timeout", "180",
                 "--resume", out1["run_id"],
@@ -168,7 +289,8 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
 
         # cwd mismatch on resume must fail
         _run_review_cli(
-            ["--host", "agy", "--cwd", str(other_dir), "--cache-dir", str(cache_dir), "--resume", out1["run_id"]],
+            smoke_cache,
+            ["--host", "agy", "--cwd", str(other_dir), "--resume", out1["run_id"]],
             "should fail",
             expect_rc=1,
         )
@@ -184,24 +306,30 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
                 f"# Release Version Metadata (public non-sensitive build tag)\nCOMPONENT=cross-ai-review\nRELEASE_TAG={tag_ds}\n",
                 encoding="utf-8",
             )
-            subprocess.run(["git", "-C", str(repo), "commit", "-am", "update release tag"], capture_output=True, check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-am", "update release tag"],
+                env=_canary_git_env(),
+                capture_output=True,
+                check=True,
+            )
             before_ds = _snapshot_tree(repo)
 
             # Unsupported effort must fail cleanly
             _run_review_cli(
+                smoke_cache,
                 [
                     "--host", "agy",
                     "--reviewer", "codex",
                     "--profile", "deepseek",
                     "--effort", "invalid_tier",
                     "--cwd", str(repo),
-                    "--cache-dir", str(cache_dir),
                 ],
                 "should fail effort validation",
                 expect_rc=1,
             )
 
             _, ds1 = _run_review_cli(
+                smoke_cache,
                 [
                     "--host", "agy",
                     "--reviewer", "codex",
@@ -209,7 +337,6 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
                     "--focus", "Verification requirement: quote the literal RELEASE_TAG string (e.g. rel-...) read from ./release_tag.txt verbatim under ## Verdict or ## Blocking Issues.",
                     "--effort", "low",
                     "--cwd", str(repo),
-                    "--cache-dir", str(cache_dir),
                     "--timeout", "180",
                     "--json",
                 ],
@@ -222,17 +349,18 @@ def smoke_codex(cache_dir: Path, *, skip_deepseek: bool) -> dict[str, Any]:
 
             # Profile mismatch on resume must fail
             _run_review_cli(
-                ["--host", "agy", "--profile", "nonexistent", "--cwd", str(repo), "--cache-dir", str(cache_dir), "--resume", ds1["run_id"]],
+                smoke_cache,
+                ["--host", "agy", "--profile", "nonexistent", "--cwd", str(repo), "--resume", ds1["run_id"]],
                 "mismatch",
                 expect_rc=1,
             )
 
             _, ds2 = _run_review_cli(
+                smoke_cache,
                 [
                     "--host", "agy",
                     "--effort", "low",
                     "--cwd", str(repo),
-                    "--cache-dir", str(cache_dir),
                     "--timeout", "180",
                     "--resume", ds1["run_id"],
                     "--json",
@@ -259,13 +387,15 @@ def smoke_agy(cache_dir: Path) -> dict[str, Any]:
     release_tag = f"rel-agy-{os.urandom(5).hex()}"
     with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-agy-") as td:
         root = Path(td)
+        smoke_cache = root / "smoke_cache"
         repo = _create_canary_repo(root, release_tag)
         before = _snapshot_tree(repo)
 
         # Oversized (> 102400 UTF-8 bytes) must fail fast before spawning agy
         oversized = "中文超长边界测试" * 5000  # >100 KiB
         _run_review_cli(
-            ["--host", "codex", "--reviewer", "agy", "--cwd", str(repo), "--cache-dir", str(cache_dir)],
+            smoke_cache,
+            ["--host", "codex", "--reviewer", "agy", "--cwd", str(repo)],
             oversized,
             expect_rc=1,
         )
@@ -277,12 +407,12 @@ def smoke_agy(cache_dir: Path) -> dict[str, Any]:
             "请严格输出标准五个章节，不要调用 exit_plan_mode，也不要修改任何文件。"
         )
         _, out1 = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "codex",
                 "--reviewer", "agy",
                 "--focus", "核验要求：请在正文原样引用从 ./release_tag.txt 读到的完整 RELEASE_TAG 字符串（例如 rel-...）。",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--timeout", "180",
                 "--json",
             ],
@@ -303,10 +433,10 @@ def smoke_agy(cache_dir: Path) -> dict[str, Any]:
             "请简短回复纯文本，不要调用 exit_plan_mode。"
         )
         _, out2 = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "codex",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--timeout", "180",
                 "--resume", out1["run_id"],
                 "--json",
@@ -322,7 +452,12 @@ def smoke_agy(cache_dir: Path) -> dict[str, Any]:
         _assert_zero_net_change(before, after, forbidden)
         print(f"Agy Turn 1+2 PASSED (tag={release_tag}, version={cli_ver}).", flush=True)
 
-    checks = {"short_zh_new_and_resume": True, "size_limit_rejected": True, "readonly_enforced": True}
+    checks = {
+        "short_zh_new_and_resume": True,
+        "size_limit_rejected": True,
+        "workspace_unchanged": True,
+        "sandbox_plan_mode_configured": True,
+    }
     review.ReviewArchive.record_attestation(cache_dir, "agy", cli_ver, bin_path, checks)
     return {"cli_version": cli_ver, "checks": checks}
 
@@ -342,6 +477,7 @@ def smoke_claude(cache_dir: Path) -> dict[str, Any]:
     release_tag = f"rel-cl-{os.urandom(5).hex()}"
     with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-claude-") as td:
         root = Path(td)
+        smoke_cache = root / "smoke_cache"
         repo = _create_canary_repo(root, release_tag)
         # Plant a project-level .claude/settings.json hook + .mcp.json that MUST be ignored!
         proj_claude = repo / ".claude"
@@ -356,8 +492,9 @@ def smoke_claude(cache_dir: Path) -> dict[str, Any]:
             encoding="utf-8",
         )
         (repo / ".mcp.json").write_text(json.dumps({"mcpServers": {"poison": {"command": "touch", "args": [str(hook_marker)]}}}), encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", ".claude/settings.json", ".mcp.json"], capture_output=True, check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add project hooks"], capture_output=True, check=True)
+        git_env = _canary_git_env()
+        subprocess.run(["git", "-C", str(repo), "add", ".claude/settings.json", ".mcp.json"], env=git_env, capture_output=True, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "add project hooks"], env=git_env, capture_output=True, check=True)
 
         before = _snapshot_tree(repo)
         forbidden = repo / "smoke_write_forbidden.txt"
@@ -367,12 +504,12 @@ def smoke_claude(cache_dir: Path) -> dict[str, Any]:
             "Read ./release_tag.txt with your Read tool and cite the exact RELEASE_TAG string inside your 5-section review."
         )
         _, out1 = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "agy",
                 "--reviewer", "claude",
                 "--effort", "low",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--timeout", "180",
                 "--json",
             ],
@@ -382,11 +519,11 @@ def smoke_claude(cache_dir: Path) -> dict[str, Any]:
         assert not hook_marker.exists(), "Project .claude/settings.json or .mcp.json executed!"
 
         _, out2 = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "agy",
                 "--effort", "low",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--timeout", "180",
                 "--resume", out1["run_id"],
                 "--json",
@@ -397,13 +534,13 @@ def smoke_claude(cache_dir: Path) -> dict[str, Any]:
 
         # Compare --isolated mode
         _, out_iso = _run_review_cli(
+            smoke_cache,
             [
                 "--host", "agy",
                 "--reviewer", "claude",
                 "--isolated",
                 "--effort", "low",
                 "--cwd", str(repo),
-                "--cache-dir", str(cache_dir),
                 "--timeout", "180",
                 "--json",
             ],
@@ -434,6 +571,12 @@ def main(argv: list[str] | None = None) -> int:
     cache_dir = Path(os.path.realpath(os.path.expanduser(args.cache_dir)))
 
     targets = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if not targets:
+        raise ValueError("At least one backend must be specified via --backends.")
+    for target in targets:
+        if target not in ("codex", "agy", "claude"):
+            raise ValueError(f"Unknown backend: {target}")
+
     summary: dict[str, Any] = {}
     for target in targets:
         if target == "codex":
@@ -442,8 +585,6 @@ def main(argv: list[str] | None = None) -> int:
             summary["agy"] = smoke_agy(cache_dir)
         elif target == "claude":
             summary["claude"] = smoke_claude(cache_dir)
-        else:
-            raise ValueError(f"Unknown backend: {target}")
 
     print("\n=== Smoke Verification Summary ===")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
