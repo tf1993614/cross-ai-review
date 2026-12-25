@@ -57,6 +57,51 @@ def _snapshot_leaf(path: Path, st: os.stat_result, *, include_mtime: bool) -> tu
     return ("other", fmt, st.st_mtime_ns) if include_mtime else ("other", fmt)
 
 
+def _walk_snapshot_tree(
+    walk_root: Path,
+    *,
+    rel_base: Path,
+    include_mtime: bool,
+    entries_out: dict[str, Any],
+    dirs_out: list[str] | None = None,
+    skip_root_entry: str | None = None,
+) -> None:
+    """Walk walk_root without following symlinks and record entries relative to rel_base."""
+    for dirpath, dirnames, filenames in os.walk(walk_root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(rel_base).as_posix()
+        is_walk_root = Path(dirpath) == walk_root
+        if is_walk_root and skip_root_entry:
+            dirnames[:] = sorted(d for d in dirnames if d != skip_root_entry)
+        else:
+            dirnames.sort()
+        filenames.sort()
+        if dirs_out is not None:
+            dirs_out.append(rel_dir)
+        else:
+            entries_out[rel_dir] = ("dir",)
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = Path(dirpath) / dname
+            dst = os.lstat(dpath)
+            if stat.S_ISLNK(dst.st_mode):
+                entries_out[dpath.relative_to(rel_base).as_posix()] = _snapshot_leaf(
+                    dpath, dst, include_mtime=include_mtime
+                )
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if is_walk_root and skip_root_entry and fname == skip_root_entry:
+                continue
+            fpath = Path(dirpath) / fname
+            fst = os.lstat(fpath)
+            entries_out[fpath.relative_to(rel_base).as_posix()] = _snapshot_leaf(
+                fpath, fst, include_mtime=include_mtime
+            )
+
+
 def _record_git_metadata_entry(git_root: Path, entry_name: str, out: dict[str, Any]) -> None:
     entry_path = git_root / entry_name
     try:
@@ -66,54 +111,26 @@ def _record_git_metadata_entry(git_root: Path, entry_name: str, out: dict[str, A
     if not stat.S_ISDIR(st.st_mode):
         out[entry_name] = _snapshot_leaf(entry_path, st, include_mtime=False)
         return
-
-    for dirpath, dirnames, filenames in os.walk(entry_path, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        rel_dir = Path(dirpath).relative_to(git_root).as_posix()
-        out[rel_dir] = ("dir",)
-        kept_dirs: list[str] = []
-        for dname in dirnames:
-            dpath = Path(dirpath) / dname
-            dst = os.lstat(dpath)
-            if stat.S_ISLNK(dst.st_mode):
-                out[dpath.relative_to(git_root).as_posix()] = _snapshot_leaf(dpath, dst, include_mtime=False)
-            else:
-                kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-        for fname in filenames:
-            fpath = Path(dirpath) / fname
-            fst = os.lstat(fpath)
-            out[fpath.relative_to(git_root).as_posix()] = _snapshot_leaf(fpath, fst, include_mtime=False)
+    _walk_snapshot_tree(
+        entry_path,
+        rel_base=git_root,
+        include_mtime=False,
+        entries_out=out,
+    )
 
 
 def _snapshot_tree(root: Path) -> dict[str, Any]:
     """Capture working-tree entries (with mtime_ns) and .git metadata content digests (without .git mtime_ns)."""
     files: dict[str, tuple[Any, ...]] = {}
     dirs: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        rel_dir = Path(dirpath).relative_to(root).as_posix()
-        if rel_dir == ".":
-            dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        else:
-            dirnames.sort()
-        filenames.sort()
-        dirs.append(rel_dir)
-        kept_dirs: list[str] = []
-        for dname in dirnames:
-            dpath = Path(dirpath) / dname
-            dst = os.lstat(dpath)
-            if stat.S_ISLNK(dst.st_mode):
-                files[dpath.relative_to(root).as_posix()] = _snapshot_leaf(dpath, dst, include_mtime=True)
-            else:
-                kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-        for fname in filenames:
-            if rel_dir == "." and fname == ".git":
-                continue
-            fpath = Path(dirpath) / fname
-            fst = os.lstat(fpath)
-            files[fpath.relative_to(root).as_posix()] = _snapshot_leaf(fpath, fst, include_mtime=True)
+    _walk_snapshot_tree(
+        root,
+        rel_base=root,
+        include_mtime=True,
+        entries_out=files,
+        dirs_out=dirs,
+        skip_root_entry=".git",
+    )
 
     git_metadata: dict[str, Any] = {}
     git_root = root / ".git"

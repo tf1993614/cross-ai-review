@@ -41,6 +41,14 @@ _VALID_REVIEW_TEMPLATE = (
     "1. [P2] None required.\n"
 )
 
+_GIT_IDENTITY_VARS: dict[str, str] = {
+    "GIT_AUTHOR_NAME": "Smoke",
+    "GIT_AUTHOR_EMAIL": "smoke@example.com",
+    "GIT_COMMITTER_NAME": "Smoke",
+    "GIT_COMMITTER_EMAIL": "smoke@example.com",
+    "GIT_OPTIONAL_LOCKS": "0",
+}
+
 
 @dataclass(frozen=True)
 class _ArchiveSnapshot:
@@ -50,6 +58,24 @@ class _ArchiveSnapshot:
     runs: dict[str, bytes | None]
     locks: list[str]
     verified_backends_bytes: bytes | None
+
+
+@dataclass(frozen=True)
+class _SmokeSandbox:
+    root: Path
+    bin_dir: Path
+    home_dir: Path
+    state_dir: Path
+    log_file: Path
+
+    def env(self, *, with_log: bool = False, **extra: str) -> dict[str, str]:
+        return _build_isolated_env(
+            self.bin_dir,
+            self.home_dir,
+            state_dir=self.state_dir,
+            log_file=self.log_file if with_log else None,
+            **extra,
+        )
 
 
 def _build_isolated_env(
@@ -81,17 +107,6 @@ def _build_isolated_env(
     return env
 
 
-def _git_env() -> dict[str, str]:
-    return {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Test",
-        "GIT_AUTHOR_EMAIL": "test@example.com",
-        "GIT_COMMITTER_NAME": "Test",
-        "GIT_COMMITTER_EMAIL": "test@example.com",
-        "GIT_OPTIONAL_LOCKS": "0",
-    }
-
-
 def _install_fake_smoke_clis(bin_dir: Path) -> None:
     """Install local-substitutable fake codex, agy, and claude executables on bin_dir."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -104,6 +119,7 @@ import subprocess
 import sys
 
 VALID_REVIEW_TEMPLATE = {_VALID_REVIEW_TEMPLATE!r}
+GIT_IDENTITY_VARS = {_GIT_IDENTITY_VARS!r}
 
 def _read_tag(cwd: Path) -> str:
     txt = (cwd / "release_tag.txt").read_text(encoding="utf-8")
@@ -148,18 +164,10 @@ def _maybe_touch_git_mtime(reviewer: str, cwd: Path) -> None:
             os.utime(target, ns=(st.st_atime_ns + 120_000_000_000, st.st_mtime_ns + 120_000_000_000))
 
 def _run_git(cwd: Path, args: list[str], *, input_text: str | None = None) -> None:
-    env = {{
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Mutator",
-        "GIT_AUTHOR_EMAIL": "mutator@example.com",
-        "GIT_COMMITTER_NAME": "Mutator",
-        "GIT_COMMITTER_EMAIL": "mutator@example.com",
-        "GIT_OPTIONAL_LOCKS": "0",
-    }}
     proc = subprocess.run(
         ["git", "-C", str(cwd), *args],
         input=input_text,
-        env=env,
+        env={{**os.environ, **GIT_IDENTITY_VARS}},
         capture_output=True,
         text=True,
         check=False,
@@ -195,6 +203,24 @@ def _maybe_mutate_repo(reviewer: str, cwd: Path) -> None:
         (cwd / "dangling_link").symlink_to("/nonexistent/smoke/target")
     else:
         raise RuntimeError(f"Unknown FAKE_SMOKE_MUTATE_KIND: {{kind}}")
+
+def _resolve_session_tag(
+    reviewer: str,
+    cwd: Path,
+    existing_id: str | None,
+    new_prefix: str,
+) -> tuple[str, str]:
+    if existing_id is not None:
+        tag = _load_tag(reviewer, existing_id)
+        if os.environ.get("FAKE_SMOKE_FAIL_TARGET") == reviewer:
+            tag = "WRONG-TAG-OMITTED"
+        return existing_id, tag
+    tag = _read_tag(cwd)
+    new_id = f"{{new_prefix}}-{{os.urandom(4).hex()}}"
+    _save_tag(reviewer, new_id, tag)
+    _maybe_touch_git_mtime(reviewer, cwd)
+    _maybe_mutate_repo(reviewer, cwd)
+    return new_id, tag
 """
 
     codex_script = common_preamble + """
@@ -238,17 +264,12 @@ _ = sys.stdin.read()
 assert out_msg_path is not None, "codex missing -o out_msg_path"
 _log_event({"reviewer": "codex", "out_msg_path": str(out_msg_path), "cwd": str(cwd), "profile": profile, "is_resume": is_resume})
 
-if is_resume:
-    assert session_id is not None
-    tag = _load_tag("codex", session_id)
-    if os.environ.get("FAKE_SMOKE_FAIL_TARGET") == "codex":
-        tag = "WRONG-TAG-OMITTED"
-else:
-    tag = _read_tag(cwd)
-    session_id = f"codex-{profile}-{os.urandom(4).hex()}"
-    _save_tag("codex", session_id, tag)
-    _maybe_touch_git_mtime("codex", cwd)
-    _maybe_mutate_repo("codex", cwd)
+session_id, tag = _resolve_session_tag(
+    "codex",
+    cwd,
+    session_id if is_resume else None,
+    f"codex-{profile}",
+)
 
 review_text = VALID_REVIEW_TEMPLATE.format(tag=tag)
 out_msg_path.write_text(review_text, encoding="utf-8")
@@ -292,19 +313,8 @@ if '"deny"' not in settings_raw or '"command"' not in settings_raw:
     sys.exit(2)
 
 cwd = Path.cwd()
-conv_id: str | None = None
-if "-r" in args:
-    r_idx = args.index("-r")
-    conv_id = args[r_idx + 1]
-    tag = _load_tag("agy", conv_id)
-    if os.environ.get("FAKE_SMOKE_FAIL_TARGET") == "agy":
-        tag = "WRONG-TAG-OMITTED"
-else:
-    tag = _read_tag(cwd)
-    conv_id = f"agy-conv-{os.urandom(4).hex()}"
-    _save_tag("agy", conv_id, tag)
-    _maybe_touch_git_mtime("agy", cwd)
-    _maybe_mutate_repo("agy", cwd)
+existing_id = args[args.index("-r") + 1] if "-r" in args else None
+conv_id, tag = _resolve_session_tag("agy", cwd, existing_id, "agy-conv")
 
 _log_event({"reviewer": "agy", "cwd": str(cwd), "conv_id": conv_id, "is_resume": "-r" in args})
 review_text = VALID_REVIEW_TEMPLATE.format(tag=tag)
@@ -333,19 +343,8 @@ if not has_user_sources and "--restricted" not in args:
 
 _ = sys.stdin.read()
 cwd = Path.cwd()
-sid: str | None = None
-if "--resume" in args:
-    r_idx = args.index("--resume")
-    sid = args[r_idx + 1]
-    tag = _load_tag("claude", sid)
-    if os.environ.get("FAKE_SMOKE_FAIL_TARGET") == "claude":
-        tag = "WRONG-TAG-OMITTED"
-else:
-    tag = _read_tag(cwd)
-    sid = f"claude-sid-{os.urandom(4).hex()}"
-    _save_tag("claude", sid, tag)
-    _maybe_touch_git_mtime("claude", cwd)
-    _maybe_mutate_repo("claude", cwd)
+existing_id = args[args.index("--resume") + 1] if "--resume" in args else None
+sid, tag = _resolve_session_tag("claude", cwd, existing_id, "claude-sid")
 
 _log_event({"reviewer": "claude", "cwd": str(cwd), "sid": sid, "isolated": "--restricted" in args, "is_resume": "--resume" in args})
 review_text = VALID_REVIEW_TEMPLATE.format(tag=tag)
@@ -364,24 +363,37 @@ print(json.dumps({
         os.chmod(path, 0o755)
 
 
+def _create_smoke_sandbox(root: Path) -> _SmokeSandbox:
+    bin_dir = root / "bin"
+    home_dir = root / "home"
+    home_dir.mkdir()
+    state_dir = root / "fake_state"
+    log_file = root / "fake_calls.jsonl"
+    _install_fake_smoke_clis(bin_dir)
+    return _SmokeSandbox(
+        root=root,
+        bin_dir=bin_dir,
+        home_dir=home_dir,
+        state_dir=state_dir,
+        log_file=log_file,
+    )
+
+
 def _create_sentinel_archive(
-    root: Path,
-    bin_dir: Path,
-    home_dir: Path,
-    state_dir: Path,
+    sandbox: _SmokeSandbox,
     *,
     seed_attestations: dict[str, tuple[str, Path, dict[str, Any]]] | None = None,
 ) -> Path:
     """Populate a genuine pre-existing user Review Archive using review.py CLI."""
-    sentinel_repo = root / "sentinel_repo"
+    sentinel_repo = sandbox.root / "sentinel_repo"
     sentinel_repo.mkdir()
-    genv = _git_env()
+    genv = {**os.environ, **_GIT_IDENTITY_VARS}
     subprocess.run(["git", "-C", str(sentinel_repo), "init"], env=genv, check=True, capture_output=True)
     (sentinel_repo / "release_tag.txt").write_text("RELEASE_TAG=sentinel-user-tag\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(sentinel_repo), "add", "release_tag.txt"], env=genv, check=True, capture_output=True)
     subprocess.run(["git", "-C", str(sentinel_repo), "commit", "-m", "init sentinel"], env=genv, check=True, capture_output=True)
 
-    target_cache = root / "user_archive"
+    target_archive = sandbox.root / "user_archive"
     proc = subprocess.run(
         [
             sys.executable,
@@ -393,11 +405,11 @@ def _create_sentinel_archive(
             "--cwd",
             str(sentinel_repo),
             "--cache-dir",
-            str(target_cache),
+            str(target_archive),
             "--json",
         ],
         input="Sentinel user plan review.",
-        env=_build_isolated_env(bin_dir, home_dir, state_dir=state_dir),
+        env=sandbox.env(),
         capture_output=True,
         text=True,
         timeout=30,
@@ -408,13 +420,13 @@ def _create_sentinel_archive(
 
     if seed_attestations:
         for reviewer_name, (ver, bpath, checks) in seed_attestations.items():
-            review.ReviewArchive.record_attestation(target_cache, reviewer_name, ver, bpath, checks)
+            review.ReviewArchive.record_attestation(target_archive, reviewer_name, ver, bpath, checks)
 
-    return target_cache
+    return target_archive
 
 
-def _capture_archive_state(cache_dir: Path) -> _ArchiveSnapshot:
-    if not cache_dir.exists():
+def _capture_archive_state(archive_dir: Path) -> _ArchiveSnapshot:
+    if not archive_dir.exists():
         return _ArchiveSnapshot(
             exists=False,
             latest_target=None,
@@ -423,19 +435,19 @@ def _capture_archive_state(cache_dir: Path) -> _ArchiveSnapshot:
             locks=[],
             verified_backends_bytes=None,
         )
-    latest_path = cache_dir / "latest"
+    latest_path = archive_dir / "latest"
     latest_target = os.readlink(latest_path) if latest_path.is_symlink() else None
-    index_path = cache_dir / "index.jsonl"
+    index_path = archive_dir / "index.jsonl"
     index_bytes = index_path.read_bytes() if index_path.is_file() else None
-    runs_dir = cache_dir / "runs"
+    runs_dir = archive_dir / "runs"
     runs: dict[str, bytes | None] = {}
     if runs_dir.is_dir():
         for entry in sorted(runs_dir.iterdir(), key=lambda p: p.name):
             meta = entry / "meta.json"
             runs[entry.name] = meta.read_bytes() if meta.is_file() else None
-    locks_dir = cache_dir / "locks"
+    locks_dir = archive_dir / "locks"
     locks = sorted(p.name for p in locks_dir.iterdir()) if locks_dir.is_dir() else []
-    vb_path = cache_dir / "verified_backends.json"
+    vb_path = archive_dir / "verified_backends.json"
     vb_bytes = vb_path.read_bytes() if vb_path.is_file() else None
     return _ArchiveSnapshot(
         exists=True,
@@ -476,30 +488,16 @@ def _parse_smoke_summary(stdout: str) -> dict[str, Any]:
 class SmokeRunnerIsolationTests(unittest.TestCase):
     def test_passing_smoke_runs_isolate_canary_archive_and_preserve_sentinel_user_archive(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-iso-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            log_file = root / "fake_calls.jsonl"
-            _install_fake_smoke_clis(bin_dir)
-
-            target_cache = _create_sentinel_archive(root, bin_dir, home_dir, state_dir)
-            before = _capture_archive_state(target_cache)
+            sandbox = _create_smoke_sandbox(Path(td))
+            target_archive = _create_sentinel_archive(sandbox)
+            before = _capture_archive_state(target_archive)
             self.assertIsNotNone(before.latest_target)
             self.assertEqual(len(before.runs), 1)
             self.assertIsNone(before.verified_backends_bytes)
 
-            log_file.unlink(missing_ok=True)
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
-                log_file=log_file,
-                CROSS_AI_REVIEW_CACHE_DIR=str(target_cache),
-            )
+            env = sandbox.env(with_log=True, CROSS_AI_REVIEW_CACHE_DIR=str(target_archive))
             proc = _run_smoke(
-                ["--backends", "codex,agy,claude", "--cache-dir", str(target_cache)],
+                ["--backends", "codex,agy,claude", "--cache-dir", str(target_archive)],
                 env=env,
             )
             self.assertEqual(proc.returncode, 0, f"smoke_test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
@@ -518,22 +516,26 @@ class SmokeRunnerIsolationTests(unittest.TestCase):
             )
             self.assertNotIn("readonly_enforced", summary["agy"]["checks"])
 
-            after = _capture_archive_state(target_cache)
+            after = _capture_archive_state(target_archive)
             self.assertEqual(after.latest_target, before.latest_target)
             self.assertEqual(after.index_bytes, before.index_bytes)
             self.assertEqual(after.runs, before.runs)
             self.assertEqual(after.locks, before.locks)
             self.assertIsNotNone(after.verified_backends_bytes)
 
-            events = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            events = [
+                json.loads(line)
+                for line in sandbox.log_file.read_text(encoding="utf-8").split("\n")
+                if line.strip()
+            ]
             codex_out_paths = [Path(ev["out_msg_path"]) for ev in events if ev.get("reviewer") == "codex"]
             self.assertGreaterEqual(len(codex_out_paths), 4)
             for out_path in codex_out_paths:
-                self.assertFalse(out_path.is_relative_to(target_cache), f"Canary leaked into target_cache: {out_path}")
+                self.assertFalse(out_path.is_relative_to(target_archive), f"Canary leaked into target_archive: {out_path}")
                 self.assertIn("smoke_cache", out_path.parts)
                 self.assertFalse(out_path.exists(), f"Temporary smoke_cache should be cleaned up: {out_path}")
 
-            attestations = json.loads((target_cache / "verified_backends.json").read_text(encoding="utf-8"))
+            attestations = json.loads((target_archive / "verified_backends.json").read_text(encoding="utf-8"))
             self.assertEqual(set(attestations), {"codex", "agy", "claude"})
             for rname, expected_ver in (
                 ("codex", "codex-cli 0.179.0-fake"),
@@ -543,147 +545,101 @@ class SmokeRunnerIsolationTests(unittest.TestCase):
                 entry = attestations[rname]
                 self.assertTrue(entry["smoke_passed"])
                 self.assertEqual(entry["cli_version"], expected_ver)
-                self.assertEqual(Path(entry["binary_path"]), (bin_dir / rname).resolve())
+                self.assertEqual(Path(entry["binary_path"]), (sandbox.bin_dir / rname).resolve())
             self.assertEqual(attestations["agy"]["checks"], summary["agy"]["checks"])
 
     def test_failing_smoke_run_does_not_initialize_absent_target_archive(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-fail-absent-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            _install_fake_smoke_clis(bin_dir)
-
-            absent_cache = root / "absent_target_cache"
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
+            sandbox = _create_smoke_sandbox(Path(td))
+            absent_archive = sandbox.root / "absent_target_archive"
+            env = sandbox.env(
                 FAKE_SMOKE_FAIL_TARGET="agy",
-                CROSS_AI_REVIEW_CACHE_DIR=str(absent_cache),
+                CROSS_AI_REVIEW_CACHE_DIR=str(absent_archive),
             )
             proc = _run_smoke(
-                ["--backends", "agy", "--cache-dir", str(absent_cache)],
+                ["--backends", "agy", "--cache-dir", str(absent_archive)],
                 env=env,
             )
             self.assertNotEqual(proc.returncode, 0)
             combined = proc.stdout + "\n" + proc.stderr
             self.assertIn("not recalled", combined)
-            self.assertFalse(absent_cache.exists(), "Failing smoke run created absent target archive")
+            self.assertFalse(absent_archive.exists(), "Failing smoke run created absent target Review Archive")
 
     def test_failing_smoke_run_preserves_sentinel_archive_and_existing_attestations(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-fail-sentinel-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            _install_fake_smoke_clis(bin_dir)
-
-            target_cache = _create_sentinel_archive(
-                root,
-                bin_dir,
-                home_dir,
-                state_dir,
+            sandbox = _create_smoke_sandbox(Path(td))
+            target_archive = _create_sentinel_archive(
+                sandbox,
                 seed_attestations={
-                    "agy": ("1.6.2-old", bin_dir / "agy", {"workspace_unchanged": True}),
+                    "agy": ("1.6.2-old", sandbox.bin_dir / "agy", {"workspace_unchanged": True}),
                 },
             )
-            before = _capture_archive_state(target_cache)
+            before = _capture_archive_state(target_archive)
             self.assertIsNotNone(before.verified_backends_bytes)
 
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
+            env = sandbox.env(
                 FAKE_SMOKE_FAIL_TARGET="agy",
-                CROSS_AI_REVIEW_CACHE_DIR=str(target_cache),
+                CROSS_AI_REVIEW_CACHE_DIR=str(target_archive),
             )
             proc = _run_smoke(
-                ["--backends", "agy", "--cache-dir", str(target_cache)],
+                ["--backends", "agy", "--cache-dir", str(target_archive)],
                 env=env,
             )
             self.assertNotEqual(proc.returncode, 0)
             combined = proc.stdout + "\n" + proc.stderr
             self.assertIn("not recalled", combined)
 
-            after = _capture_archive_state(target_cache)
+            after = _capture_archive_state(target_archive)
             self.assertEqual(after, before)
 
-    def test_partial_multi_backend_failure_attests_only_passing_reviewer(self) -> None:
+    def test_partial_multi_reviewer_failure_attests_only_passing_reviewer(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-partial-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            _install_fake_smoke_clis(bin_dir)
-
-            target_cache = _create_sentinel_archive(
-                root,
-                bin_dir,
-                home_dir,
-                state_dir,
+            sandbox = _create_smoke_sandbox(Path(td))
+            target_archive = _create_sentinel_archive(
+                sandbox,
                 seed_attestations={
-                    "agy": ("1.6.2-old", bin_dir / "agy", {"workspace_unchanged": True}),
+                    "agy": ("1.6.2-old", sandbox.bin_dir / "agy", {"workspace_unchanged": True}),
                 },
             )
-            before = _capture_archive_state(target_cache)
+            before = _capture_archive_state(target_archive)
 
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
+            env = sandbox.env(
                 FAKE_SMOKE_FAIL_TARGET="agy",
-                CROSS_AI_REVIEW_CACHE_DIR=str(target_cache),
+                CROSS_AI_REVIEW_CACHE_DIR=str(target_archive),
             )
             proc = _run_smoke(
-                ["--backends", "codex,agy", "--skip-deepseek", "--cache-dir", str(target_cache)],
+                ["--backends", "codex,agy", "--skip-deepseek", "--cache-dir", str(target_archive)],
                 env=env,
             )
             self.assertNotEqual(proc.returncode, 0)
             combined = proc.stdout + "\n" + proc.stderr
             self.assertIn("not recalled", combined)
 
-            after = _capture_archive_state(target_cache)
+            after = _capture_archive_state(target_archive)
             self.assertEqual(after.latest_target, before.latest_target)
             self.assertEqual(after.index_bytes, before.index_bytes)
             self.assertEqual(after.runs, before.runs)
             self.assertEqual(after.locks, before.locks)
 
-            attestations = json.loads((target_cache / "verified_backends.json").read_text(encoding="utf-8"))
+            attestations = json.loads((target_archive / "verified_backends.json").read_text(encoding="utf-8"))
             self.assertEqual(set(attestations), {"codex", "agy"})
             self.assertEqual(attestations["codex"]["cli_version"], "codex-cli 0.179.0-fake")
             self.assertFalse(attestations["codex"]["checks"]["deepseek_new_and_resume"])
             self.assertEqual(attestations["agy"]["cli_version"], "1.6.2-old")
 
-    def test_unknown_backend_fails_fast_without_running_earlier_backends_or_touching_archive(self) -> None:
+    def test_unknown_backend_fails_fast_without_running_earlier_reviewers_or_touching_archive(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-bad-backend-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            log_file = root / "fake_calls.jsonl"
-            _install_fake_smoke_clis(bin_dir)
-
-            absent_cache = root / "absent_target_cache"
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
-                log_file=log_file,
-            )
+            sandbox = _create_smoke_sandbox(Path(td))
+            absent_archive = sandbox.root / "absent_target_archive"
             proc = _run_smoke(
-                ["--backends", "codex,bogus", "--cache-dir", str(absent_cache)],
-                env=env,
+                ["--backends", "codex,bogus", "--cache-dir", str(absent_archive)],
+                env=sandbox.env(with_log=True),
             )
             self.assertNotEqual(proc.returncode, 0)
             combined = proc.stdout + "\n" + proc.stderr
             self.assertIn("Unknown backend", combined)
-            self.assertFalse(absent_cache.exists())
-            self.assertFalse(log_file.exists(), "Earlier backend ran despite unknown backend in --backends")
+            self.assertFalse(absent_archive.exists())
+            self.assertFalse(sandbox.log_file.exists(), "Earlier Reviewer ran despite unknown backend in --backends")
 
     def test_git_metadata_mutations_trigger_smoke_failure_without_attesting(self) -> None:
         cases: list[tuple[str, str, list[str]]] = [
@@ -698,76 +654,47 @@ class SmokeRunnerIsolationTests(unittest.TestCase):
             ("codex", "config", ["--backends", "codex", "--skip-deepseek"]),
         ]
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-git-mut-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            _install_fake_smoke_clis(bin_dir)
-
+            sandbox = _create_smoke_sandbox(Path(td))
             for idx, (reviewer_name, kind, cli_args) in enumerate(cases):
                 with self.subTest(reviewer=reviewer_name, kind=kind):
-                    absent_cache = root / f"absent_cache_{idx}"
-                    env = _build_isolated_env(
-                        bin_dir,
-                        home_dir,
-                        state_dir=state_dir,
+                    absent_archive = sandbox.root / f"absent_archive_{idx}"
+                    env = sandbox.env(
                         FAKE_SMOKE_MUTATE_TARGET=reviewer_name,
                         FAKE_SMOKE_MUTATE_KIND=kind,
                     )
-                    proc = _run_smoke([*cli_args, "--cache-dir", str(absent_cache)], env=env)
+                    proc = _run_smoke([*cli_args, "--cache-dir", str(absent_archive)], env=env)
                     self.assertNotEqual(proc.returncode, 0, f"Mutation {kind} on {reviewer_name} was not caught!")
                     combined = proc.stdout + "\n" + proc.stderr
                     self.assertIn("Workspace snapshot changed!", combined)
                     self.assertIn("git_metadata", combined)
-                    self.assertFalse(absent_cache.exists(), f"Archive created despite {kind} mutation")
+                    self.assertFalse(absent_archive.exists(), f"Archive created despite {kind} mutation")
 
     def test_git_internal_mtime_changes_without_content_change_do_not_fail(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-git-mtime-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            _install_fake_smoke_clis(bin_dir)
-
-            target_cache = root / "target_cache"
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
-                FAKE_SMOKE_TOUCH_GIT_MTIME="agy",
-            )
-            proc = _run_smoke(["--backends", "agy", "--cache-dir", str(target_cache)], env=env)
+            sandbox = _create_smoke_sandbox(Path(td))
+            target_archive = sandbox.root / "target_archive"
+            env = sandbox.env(FAKE_SMOKE_TOUCH_GIT_MTIME="agy")
+            proc = _run_smoke(["--backends", "agy", "--cache-dir", str(target_archive)], env=env)
             self.assertEqual(proc.returncode, 0, f"mtime-only change failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
-            attestations = json.loads((target_cache / "verified_backends.json").read_text(encoding="utf-8"))
+            attestations = json.loads((target_archive / "verified_backends.json").read_text(encoding="utf-8"))
             self.assertTrue(attestations["agy"]["checks"]["workspace_unchanged"])
             self.assertTrue(attestations["agy"]["checks"]["sandbox_plan_mode_configured"])
 
     def test_working_tree_dangling_symlink_mutation_fails_cleanly_without_crash(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cross-ai-smoke-symlink-") as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            home_dir = root / "home"
-            home_dir.mkdir()
-            state_dir = root / "fake_state"
-            _install_fake_smoke_clis(bin_dir)
-
-            absent_cache = root / "absent_cache"
-            env = _build_isolated_env(
-                bin_dir,
-                home_dir,
-                state_dir=state_dir,
+            sandbox = _create_smoke_sandbox(Path(td))
+            absent_archive = sandbox.root / "absent_archive"
+            env = sandbox.env(
                 FAKE_SMOKE_MUTATE_TARGET="agy",
                 FAKE_SMOKE_MUTATE_KIND="dangling_symlink",
             )
-            proc = _run_smoke(["--backends", "agy", "--cache-dir", str(absent_cache)], env=env)
+            proc = _run_smoke(["--backends", "agy", "--cache-dir", str(absent_archive)], env=env)
             self.assertNotEqual(proc.returncode, 0)
             combined = proc.stdout + "\n" + proc.stderr
             self.assertIn("Workspace snapshot changed!", combined)
             self.assertNotIn("FileNotFoundError", combined)
-            self.assertFalse(absent_cache.exists())
+            self.assertFalse(absent_archive.exists())
 
 
 if __name__ == "__main__":
