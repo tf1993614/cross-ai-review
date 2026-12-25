@@ -2,7 +2,7 @@
 
 ## Automated Checks
 
-Run the full check suite (shell syntax, `mypy --python-version 3.11` and `ruff --select F,B` across `review.py` and `tests/`, `O_DIRECTORY` symlink-classification AST guardrail, and buffered timeout-guarded offline `unittest` suite `tests/test_*.py` with host Reviewer CLI sentinels on `PATH`) via:
+Run the full check suite (shell syntax, `mypy --python-version 3.11` and `ruff --select F,B` across `skills/cross-ai-review/scripts/review.py` and `tests/`, `O_DIRECTORY` symlink-classification AST guardrail, and buffered timeout-guarded offline `unittest` suite `tests/test_*.py` with host Reviewer CLI sentinels on `PATH`) via:
 
 ```bash
 ./scripts/check.sh

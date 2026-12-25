@@ -1,5 +1,10 @@
 # cross-ai-review
 
+## Codebase layout
+
+- **Main runner**: `skills/cross-ai-review/scripts/review.py` — locate internal sections with `grep -n -A1 '^# ---' skills/cross-ai-review/scripts/review.py` before reading line ranges.
+- **Installer & tests**: `install.sh`, offline suites `tests/test_*.py`, live smoke runner `tests/smoke_test.py`.
+
 ## Agent skills
 
 ### Issue tracker

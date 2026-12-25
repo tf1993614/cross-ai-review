@@ -25,3 +25,5 @@ Judgement calls and domain invariants for `/code-review` (mechanical checks live
 - Synchronize cross-process lock and concurrency tests with readiness pipes or barriers rather than `sleep`.
 - Terminate/reap child processes before reading stderr/stdout on failure; read child pipes only after verifying failure, never as an eagerly evaluated argument to `assert*(..., msg)` while the child waits on `stdin`.
 - Assert a diagnostic substring from the expected failure path when testing fake-CLI or Git errors (never bare `assertRaises(ReviewError)` alone) so broken shims (e.g. `exit 127` on narrowed `PATH`) cannot pass falsely.
+- Manage test FIFO file descriptors, subprocesses, and helper threads with `contextlib.ExitStack` (unwinding in safe order: unblock/release, join/terminate, then close FDs); record helper-thread exceptions in a shared list and always trigger unblock/cancellation in `finally:` so setup failures fail fast instead of stalling until timeout.
+- Pass dynamic paths or values to inline `python -c` fake-CLI subprocesses via `sys.argv` instead of nested f-string quoting.
