@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from types import MappingProxyType
-from typing import Any, BinaryIO, Literal, Mapping
+from typing import Any, BinaryIO, Literal, Mapping, NamedTuple
 import uuid
 
 VALID_BACKENDS: tuple[str, ...] = ("codex", "claude", "agy")
@@ -855,9 +855,17 @@ _CODEX_NON_TOOL_ITEM_TYPES: frozenset[str] = frozenset(
     {"reasoning", "agent_message", "user_message", "error"}
 )
 _SHELL_BINARIES: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
-_SHELL_SHORT_FLAGS: frozenset[str] = frozenset("lcxevu")
+# Single-letter flags without arguments that may precede `-c`.
+_SHELL_UNARY_FLAGS: frozenset[str] = frozenset("lcxevu")
 _CODEX_TRIVIAL_NON_READ_COMMANDS: frozenset[str] = frozenset({"pwd", "echo", "true"})
 _SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _skip_leading_env_assignments(tokens: Sequence[str], idx: int = 0) -> int:
+    """Advance index past leading POSIX `KEY=VALUE` environment assignments."""
+    while idx < len(tokens) and _SHELL_ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    return idx
 
 
 def _unwrap_shell_command(command: str) -> str:
@@ -872,17 +880,9 @@ def _unwrap_shell_command(command: str) -> str:
             return cur
         if not tokens:
             return ""
-        idx = 0
-        while idx < len(tokens) and _SHELL_ENV_ASSIGN_RE.match(tokens[idx]):
-            idx += 1
+        idx = _skip_leading_env_assignments(tokens)
         if idx < len(tokens) and tokens[idx].rsplit("/", 1)[-1] == "env":
-            idx += 1
-            while (
-                idx < len(tokens)
-                and not tokens[idx].startswith("-")
-                and _SHELL_ENV_ASSIGN_RE.match(tokens[idx])
-            ):
-                idx += 1
+            idx = _skip_leading_env_assignments(tokens, idx + 1)
         if idx >= len(tokens):
             return ""
         shell_name = tokens[idx].rsplit("/", 1)[-1]
@@ -895,7 +895,7 @@ def _unwrap_shell_command(command: str) -> str:
                 j += 1
                 break
             flags = tokens[j][1:]
-            if not set(flags).issubset(_SHELL_SHORT_FLAGS):
+            if not set(flags).issubset(_SHELL_UNARY_FLAGS):
                 break
             if "c" in flags:
                 found_c = True
@@ -939,9 +939,7 @@ def _is_trivial_non_read_command(command: str) -> bool:
     if not segments:
         return True
     for seg in segments:
-        idx = 0
-        while idx < len(seg) and _SHELL_ENV_ASSIGN_RE.match(seg[idx]):
-            idx += 1
+        idx = _skip_leading_env_assignments(seg)
         if idx >= len(seg):
             continue
         cmd_name = seg[idx].rsplit("/", 1)[-1]
@@ -1155,13 +1153,20 @@ def _is_explicit_successful_read_tool_event(
     )
 
 
+class _ToolTelemetryFlags(NamedTuple):
+    """Structured classification of workspace-read vs generic tool activity."""
+
+    observed_tool_read: bool
+    tool_activity_observed: bool
+
+
 def _classify_structured_tool_telemetry(
     obj: Mapping[str, Any],
     *,
     candidate_keys: tuple[str, ...],
     read_tool_names: frozenset[str],
-) -> tuple[bool, bool]:
-    """Classify structured JSON tool telemetry into (observed_tool_read, tool_activity_observed)."""
+) -> _ToolTelemetryFlags:
+    """Classify structured JSON tool telemetry into read vs generic tool activity flags."""
     observed_tool_read = False
     tool_activity_observed = False
 
@@ -1191,7 +1196,10 @@ def _classify_structured_tool_telemetry(
         elif isinstance(val, int) and not isinstance(val, bool) and val > 0:
             tool_activity_observed = True
 
-    return observed_tool_read, (tool_activity_observed or observed_tool_read)
+    return _ToolTelemetryFlags(
+        observed_tool_read=observed_tool_read,
+        tool_activity_observed=(tool_activity_observed or observed_tool_read),
+    )
 
 
 class ClaudeAdapter(BaseAdapter):
@@ -1285,7 +1293,7 @@ class ClaudeAdapter(BaseAdapter):
         if isinstance(model_usage, dict) and model_usage:
             actual_model = next(iter(model_usage))
 
-        observed_read, tool_activity_observed = _classify_structured_tool_telemetry(
+        telemetry = _classify_structured_tool_telemetry(
             obj,
             candidate_keys=_CLAUDE_TOOL_TELEMETRY_KEYS,
             read_tool_names=_CLAUDE_READ_TOOL_NAMES,
@@ -1308,11 +1316,11 @@ class ClaudeAdapter(BaseAdapter):
             text=result_text,
             session_id=session_id,
             execution_ok=execution_ok,
-            repo_verification="observed_tool_read" if observed_read else "unverified",
+            repo_verification="observed_tool_read" if telemetry.observed_tool_read else "unverified",
             actual_model=actual_model,
             error_detail=err_detail,
             permission_denials=denials,
-            tool_activity_observed=tool_activity_observed,
+            tool_activity_observed=telemetry.tool_activity_observed,
         )
 
 
@@ -1430,7 +1438,7 @@ class AgyAdapter(BaseAdapter):
         denied_actions: list[Any] = raw_denied if isinstance(raw_denied, list) else []
 
         actual_model = obj.get("model") if isinstance(obj.get("model"), str) else None
-        observed_read, tool_activity_observed = _classify_structured_tool_telemetry(
+        telemetry = _classify_structured_tool_telemetry(
             obj,
             candidate_keys=_AGY_TOOL_TELEMETRY_KEYS,
             read_tool_names=_AGY_READ_TOOL_NAMES,
@@ -1455,11 +1463,11 @@ class AgyAdapter(BaseAdapter):
             text=resp_text,
             session_id=session_id,
             execution_ok=execution_ok,
-            repo_verification="observed_tool_read" if observed_read else "unverified",
+            repo_verification="observed_tool_read" if telemetry.observed_tool_read else "unverified",
             actual_model=actual_model,
             error_detail=err_detail,
             permission_denials=denied_actions,
-            tool_activity_observed=tool_activity_observed,
+            tool_activity_observed=telemetry.tool_activity_observed,
         )
 
 

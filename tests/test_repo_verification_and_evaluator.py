@@ -957,9 +957,9 @@ class CodexTelemetryFixtureTests(unittest.TestCase):
 
 
 class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
-    def _parse_json_backend(
+    def _parse_json_reviewer(
         self,
-        backend: str,
+        reviewer: str,
         payload: dict[str, Any],
         *,
         rc: int = 0,
@@ -967,12 +967,12 @@ class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
     ) -> Any:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            raw_path = d / f"raw-{backend}.json"
-            stderr_path = d / f"stderr-{backend}.log"
-            out_msg_path = d / f"last-{backend}.md"
+            raw_path = d / f"raw-{reviewer}.json"
+            stderr_path = d / f"stderr-{reviewer}.log"
+            out_msg_path = d / f"last-{reviewer}.md"
             raw_path.write_text(json.dumps(payload), encoding="utf-8")
             stderr_path.write_text(stderr_text, encoding="utf-8")
-            return review.ADAPTERS[backend].parse_output(
+            return review.ADAPTERS[reviewer].parse_output(
                 rc=rc,
                 raw_path=raw_path,
                 stderr_path=stderr_path,
@@ -1146,7 +1146,7 @@ class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
         for label, extra, expected_ver, expected_act in cases:
             with self.subTest(label=label):
                 payload = {**base, **extra}
-                parsed = self._parse_json_backend("claude", payload)
+                parsed = self._parse_json_reviewer("claude", payload)
                 self.assertTrue(parsed.execution_ok)
                 self.assertEqual(parsed.repo_verification, expected_ver)
                 self.assertEqual(parsed.tool_activity_observed, expected_act)
@@ -1198,14 +1198,14 @@ class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
         for label, extra, expected_ver, expected_act in cases:
             with self.subTest(label=label):
                 payload = {**base, **extra}
-                parsed = self._parse_json_backend("agy", payload)
+                parsed = self._parse_json_reviewer("agy", payload)
                 self.assertTrue(parsed.execution_ok)
                 self.assertEqual(parsed.repo_verification, expected_ver)
                 self.assertEqual(parsed.tool_activity_observed, expected_act)
 
     def test_claude_and_agy_silent_failure_variants(self) -> None:
         # Claude rc=0 + subtype=error_max_turns with is_error=False and non-empty result
-        p_cl_subtype = self._parse_json_backend(
+        p_cl_subtype = self._parse_json_reviewer(
             "claude",
             {
                 "type": "result",
@@ -1220,7 +1220,7 @@ class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
         self.assertIn("error_max_turns", p_cl_subtype.error_detail or "")
 
         # Claude rc=0 + empty result
-        p_cl_empty = self._parse_json_backend(
+        p_cl_empty = self._parse_json_reviewer(
             "claude",
             {
                 "type": "result",
@@ -1232,9 +1232,10 @@ class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
             rc=0,
         )
         self.assertFalse(p_cl_empty.execution_ok)
+        self.assertIn("claude failed", p_cl_empty.error_detail or "")
 
         # Agy rc=0 + status=ERROR with error string
-        p_agy_err = self._parse_json_backend(
+        p_agy_err = self._parse_json_reviewer(
             "agy",
             {
                 "conversation_id": "agy-err",
@@ -1248,7 +1249,7 @@ class ClaudeAndAgyTelemetryFixtureTests(unittest.TestCase):
         self.assertIn("model blocked", p_agy_err.error_detail or "")
 
         # Agy rc=0 + status=SUCCESS with empty response and no denials
-        p_agy_empty = self._parse_json_backend(
+        p_agy_empty = self._parse_json_reviewer(
             "agy",
             {
                 "conversation_id": "agy-empty",
@@ -1285,47 +1286,71 @@ def _clean_host_env(bin_dir: Path, *, home_dir: Path) -> dict[str, str]:
 
 
 class RepoVerificationRunReviewIntegrationTests(unittest.TestCase):
-    def test_run_review_propagates_tool_activity_and_does_not_suppress_inability(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            cwd = root / "work"
-            cwd.mkdir()
-            cache = root / "cache"
-            env = _clean_host_env(bin_dir, home_dir=root)
-
-            inability_review = _long_five_section_review(
-                "Unable to read the repository files in this environment."
-            )
-            _create_mock_bin(
-                bin_dir,
-                "codex",
-                f"""
-import json, sys
+    def _run_codex_review(
+        self,
+        root: Path,
+        *,
+        proposal: str,
+        review_text: str,
+        events: list[dict[str, Any]],
+    ) -> Any:
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        cwd = root / "work"
+        cwd.mkdir()
+        archive_dir = root / "archive"
+        env = _clean_host_env(bin_dir, home_dir=root)
+        events_jsonl = "\n".join(json.dumps(ev) for ev in events) + "\n"
+        _create_mock_bin(
+            bin_dir,
+            "codex",
+            f"""
+import sys
 if "--version" in sys.argv:
     print("codex-cli 0.179.0")
     sys.exit(0)
 _ = sys.stdin.read()
 out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w", encoding="utf-8").write({inability_review!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-nonread-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "web_search", "query": "x", "results": []}}}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "/workspace\\n", "command": "/bin/bash -lc pwd"}}}}))
-print(json.dumps({{"type": "turn.completed"}}))
+open(sys.argv[out_idx], "w", encoding="utf-8").write({review_text!r})
+sys.stdout.write({events_jsonl!r})
 """,
-            )
+        )
+        return review.run_review(
+            review.ReviewRequest(
+                proposal=proposal,
+                cwd=cwd,
+                cache_dir=archive_dir,
+                reviewer="codex",
+                host="agy",
+                timeout=30,
+            ),
+            env=env,
+        )
 
-            res = review.run_review(
-                review.ReviewRequest(
-                    proposal="Audit this change.",
-                    cwd=cwd,
-                    cache_dir=cache,
-                    reviewer="codex",
-                    host="agy",
-                    timeout=30,
-                ),
-                env=env,
+    def test_run_review_propagates_tool_activity_and_does_not_suppress_inability(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            inability_review = _long_five_section_review(
+                "Unable to read the repository files in this environment."
+            )
+            res = self._run_codex_review(
+                Path(td),
+                proposal="Audit this change.",
+                review_text=inability_review,
+                events=[
+                    {"type": "thread.started", "thread_id": "codex-nonread-1"},
+                    {"type": "item.completed", "item": {"type": "web_search", "query": "x", "results": []}},
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "type": "command_execution",
+                            "status": "completed",
+                            "exit_code": 0,
+                            "aggregated_output": "/workspace\n",
+                            "command": "/bin/bash -lc pwd",
+                        },
+                    },
+                    {"type": "turn.completed"},
+                ],
             )
             self.assertEqual(res.exit_code, 1)
             self.assertEqual(len(res.outcomes), 1)
@@ -1351,41 +1376,24 @@ print(json.dumps({{"type": "turn.completed"}}))
 
     def test_run_review_marks_observed_tool_read_on_completed_non_trivial_command(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            cwd = root / "work"
-            cwd.mkdir()
-            cache = root / "cache"
-            env = _clean_host_env(bin_dir, home_dir=root)
-
-            _create_mock_bin(
-                bin_dir,
-                "codex",
-                f"""
-import json, sys
-if "--version" in sys.argv:
-    print("codex-cli 0.179.0")
-    sys.exit(0)
-_ = sys.stdin.read()
-out_idx = sys.argv.index("-o") + 1
-open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
-print(json.dumps({{"type": "thread.started", "thread_id": "codex-read-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "def main(): pass\\n", "command": "/bin/bash -lc \\"sed -n '1,20p' ./app.py\\""}}}}))
-print(json.dumps({{"type": "turn.completed"}}))
-""",
-            )
-
-            res = review.run_review(
-                review.ReviewRequest(
-                    proposal="Review app.py",
-                    cwd=cwd,
-                    cache_dir=cache,
-                    reviewer="codex",
-                    host="agy",
-                    timeout=30,
-                ),
-                env=env,
+            res = self._run_codex_review(
+                Path(td),
+                proposal="Review app.py",
+                review_text=VALID_FIVE_SECTION_REVIEW,
+                events=[
+                    {"type": "thread.started", "thread_id": "codex-read-1"},
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "type": "command_execution",
+                            "status": "completed",
+                            "exit_code": 0,
+                            "aggregated_output": "def main(): pass\n",
+                            "command": '/bin/bash -lc "sed -n \'1,20p\' ./app.py"',
+                        },
+                    },
+                    {"type": "turn.completed"},
+                ],
             )
             self.assertEqual(res.exit_code, 0)
             outcome = res.outcomes[0]
