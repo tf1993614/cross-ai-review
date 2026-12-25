@@ -117,7 +117,7 @@ _ = sys.stdin.read()
 out_idx = sys.argv.index("-o") + 1
 open(sys.argv[out_idx], "w", encoding="utf-8").write({VALID_FIVE_SECTION_REVIEW!r})
 print(json.dumps({{"type": "thread.started", "thread_id": "codex-sid-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "command": "cat a.py"}}}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat a.py"}}}}))
 print(json.dumps({{"type": "turn.completed"}}))
 """,
     )
@@ -276,6 +276,7 @@ class RunReviewExecutionTests(unittest.TestCase):
             self.assertTrue(outcome.execution_ok)
             self.assertEqual(outcome.review_valid, "valid")
             self.assertEqual(outcome.repo_verification, "observed_tool_read")
+            self.assertTrue(outcome.tool_activity_observed)
             self.assertTrue(outcome.resumable)
             self.assertEqual(outcome.session_id, "codex-sid-1")
             self.assertEqual(outcome.cli_version, "codex-cli 0.179.0")

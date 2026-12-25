@@ -1,0 +1,35 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 5120,
+  "duration_api_ms": 4800,
+  "num_turns": 2,
+  "result": "## Verdict\nAPPROVE_WITH_COMMENTS - Verified app.py directly.\n\n## Blocking Issues\nNone.\n\n## Risks & Hidden Assumptions\n- Verified app.py lines 1-20.\n\n## Simpler Alternatives\n- None.\n\n## Actionable Revisions\n1. [P2] Add boundary tests.\n",
+  "session_id": "00000000-0000-4000-8000-000000000202",
+  "total_cost_usd": 0.0156,
+  "usage": {
+    "input_tokens": 1500,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 900,
+    "output_tokens": 390
+  },
+  "modelUsage": {
+    "claude-sonnet-4-5-20250929": {
+      "inputTokens": 1500,
+      "outputTokens": 390
+    }
+  },
+  "permission_denials": [],
+  "tool_uses": [
+    {
+      "name": "Read",
+      "status": "completed",
+      "is_error": false,
+      "input": {
+        "file_path": "app.py"
+      }
+    }
+  ],
+  "uuid": "00000000-0000-4000-8000-000000000292"
+}

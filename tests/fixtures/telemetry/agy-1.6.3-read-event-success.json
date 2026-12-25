@@ -1,0 +1,23 @@
+{
+  "conversation_id": "00000000-0000-4000-8000-000000000302",
+  "status": "SUCCESS",
+  "response": "## Verdict\nAPPROVE_WITH_COMMENTS - Verified deploy.yaml directly.\n\n## Blocking Issues\nNone.\n\n## Risks & Hidden Assumptions\n- Checked deploy.yaml via read_file.\n\n## Simpler Alternatives\n- None.\n\n## Actionable Revisions\n1. [P2] Update target_tag.\n",
+  "duration_seconds": 15.2,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 2400,
+    "output_tokens": 520,
+    "thinking_tokens": 260,
+    "cache_read_tokens": 1200,
+    "total_tokens": 3180
+  },
+  "tool_calls": [
+    {
+      "name": "read_file",
+      "status": "SUCCESS",
+      "input": {
+        "path": "deploy.yaml"
+      }
+    }
+  ]
+}

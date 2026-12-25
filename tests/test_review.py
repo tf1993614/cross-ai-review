@@ -145,7 +145,7 @@ if "--version" in sys.argv:
 out_idx = sys.argv.index("-o") + 1
 open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r})
 print(json.dumps({{"type": "thread.started", "thread_id": "codex-tid-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "command": "cat foo"}}}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat foo"}}}}))
 print(json.dumps({{"type": "turn.completed", "usage": {{}}}}))
 """,
             )
@@ -371,7 +371,7 @@ digest = hashlib.sha256(data).hexdigest()
 out_idx = sys.argv.index("-o") + 1
 open(sys.argv[out_idx], "w").write({VALID_FIVE_SECTION_REVIEW!r} + f"\\nLEN={{len(data)}} SHA={{digest}}\\n")
 print(json.dumps({{"type": "thread.started", "thread_id": "t-par-1"}}))
-print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution"}}}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "command_execution", "status": "completed", "exit_code": 0, "aggregated_output": "ok", "command": "cat a.py"}}}}))
 print(json.dumps({{"type": "turn.completed"}}))
 """,
             )

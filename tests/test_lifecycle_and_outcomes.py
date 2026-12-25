@@ -828,6 +828,7 @@ class UnifiedOutcomePipelineTests(unittest.TestCase):
             "execution_ok",
             "review_valid",
             "repo_verification",
+            "tool_activity_observed",
             "resumable",
             "validity_warnings",
             "requested_model",
@@ -856,6 +857,7 @@ class UnifiedOutcomePipelineTests(unittest.TestCase):
         expected_execution_ok: bool,
         expected_review_valid: str,
         expected_repo_verification: str,
+        expected_tool_activity_observed: bool,
         expected_resumable: bool,
         expected_exit_code: int,
         expected_response_file: str | None,
@@ -875,6 +877,7 @@ class UnifiedOutcomePipelineTests(unittest.TestCase):
         self.assertEqual(outcome.execution_ok, expected_execution_ok)
         self.assertEqual(outcome.review_valid, expected_review_valid)
         self.assertEqual(outcome.repo_verification, expected_repo_verification)
+        self.assertEqual(outcome.tool_activity_observed, expected_tool_activity_observed)
         self.assertEqual(outcome.resumable, expected_resumable)
         self.assertEqual(outcome.exit_code, expected_exit_code)
         self.assertEqual(outcome.requested_model, "gpt-6.3-astra")
@@ -957,6 +960,7 @@ print(json.dumps({{"type": "turn.completed"}}))
                 expected_execution_ok=True,
                 expected_review_valid="valid",
                 expected_repo_verification="observed_tool_read",
+                expected_tool_activity_observed=True,
                 expected_resumable=True,
                 expected_exit_code=0,
                 expected_response_file="response-codex.md",
@@ -985,6 +989,7 @@ sys.exit(1)
                 expected_execution_ok=False,
                 expected_review_valid="invalid",
                 expected_repo_verification="unverified",
+                expected_tool_activity_observed=False,
                 expected_resumable=False,
                 expected_exit_code=1,
                 expected_response_file=None,
@@ -1006,6 +1011,7 @@ sys.exit(1)
                 expected_execution_ok=False,
                 expected_review_valid="invalid",
                 expected_repo_verification="unverified",
+                expected_tool_activity_observed=False,
                 expected_resumable=False,
                 expected_exit_code=-2,
                 expected_response_file=None,
@@ -1059,6 +1065,7 @@ time.sleep(60)
                 expected_execution_ok=False,
                 expected_review_valid="invalid",
                 expected_repo_verification="unverified",
+                expected_tool_activity_observed=False,
                 expected_resumable=False,
                 expected_exit_code=-2,
                 expected_response_file=None,
@@ -1089,6 +1096,7 @@ time.sleep(60)
                 expected_execution_ok=False,
                 expected_review_valid="invalid",
                 expected_repo_verification="unverified",
+                expected_tool_activity_observed=False,
                 expected_resumable=False,
                 expected_exit_code=124,
                 expected_response_file=None,
@@ -1117,6 +1125,7 @@ if "--version" in sys.argv:
                 expected_execution_ok=False,
                 expected_review_valid="invalid",
                 expected_repo_verification="unverified",
+                expected_tool_activity_observed=False,
                 expected_resumable=False,
                 expected_exit_code=1,
                 expected_response_file=None,

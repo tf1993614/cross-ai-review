@@ -1,0 +1,47 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 4980,
+  "duration_api_ms": 4620,
+  "num_turns": 2,
+  "result": "## Verdict\nAPPROVE_WITH_COMMENTS - Reviewed structure.\n\n## Blocking Issues\nNone.\n\n## Risks & Hidden Assumptions\n- Read call failed during inspection.\n\n## Simpler Alternatives\n- None.\n\n## Actionable Revisions\n1. [P2] Re-check unreadable file.\n",
+  "session_id": "00000000-0000-4000-8000-000000000203",
+  "total_cost_usd": 0.0141,
+  "usage": {
+    "input_tokens": 1350,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 700,
+    "output_tokens": 310
+  },
+  "modelUsage": {
+    "claude-sonnet-4-5-20250929": {
+      "inputTokens": 1350,
+      "outputTokens": 310
+    }
+  },
+  "permission_denials": [],
+  "tools_used": ["Read", "Grep"],
+  "toolUses": {
+    "Read": 2
+  },
+  "tool_uses": [
+    {
+      "name": "WebSearch",
+      "status": "completed"
+    },
+    {
+      "name": "Glob",
+      "status": "completed"
+    },
+    {
+      "name": "Read",
+      "status": "error",
+      "is_error": true
+    },
+    {
+      "name": "Read"
+    }
+  ],
+  "uuid": "00000000-0000-4000-8000-000000000293"
+}

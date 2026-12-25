@@ -1,0 +1,37 @@
+{
+  "conversation_id": "00000000-0000-4000-8000-000000000303",
+  "status": "SUCCESS",
+  "response": "## Verdict\nAPPROVE_WITH_COMMENTS - Reviewed metadata.\n\n## Blocking Issues\nNone.\n\n## Risks & Hidden Assumptions\n- No successful workspace read event recorded.\n\n## Simpler Alternatives\n- None.\n\n## Actionable Revisions\n1. [P2] Verify file locally.\n",
+  "duration_seconds": 14.1,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 2100,
+    "output_tokens": 410,
+    "thinking_tokens": 180,
+    "cache_read_tokens": 900,
+    "total_tokens": 2690
+  },
+  "tools_used": ["read_file"],
+  "tool_uses": {
+    "read_file": 3
+  },
+  "tool_calls": [
+    {
+      "name": "run_command",
+      "status": "SUCCESS"
+    },
+    {
+      "name": "find_by_name",
+      "status": "SUCCESS"
+    },
+    {
+      "name": "read_file",
+      "status": "ERROR",
+      "ok": false
+    },
+    {
+      "name": "read_file",
+      "status": "started"
+    }
+  ]
+}

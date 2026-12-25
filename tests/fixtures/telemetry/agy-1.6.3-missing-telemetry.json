@@ -1,0 +1,14 @@
+{
+  "conversation_id": "00000000-0000-4000-8000-000000000301",
+  "status": "SUCCESS",
+  "response": "## Verdict\nAPPROVE_WITH_COMMENTS - Plan reviewed.\n\n## Blocking Issues\nNone.\n\n## Risks & Hidden Assumptions\n- Telemetry did not include tool call entries.\n\n## Simpler Alternatives\n- Keep helper small.\n\n## Actionable Revisions\n1. [P2] Add regression test.\n",
+  "duration_seconds": 12.5,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 2000,
+    "output_tokens": 450,
+    "thinking_tokens": 200,
+    "cache_read_tokens": 1000,
+    "total_tokens": 2650
+  }
+}

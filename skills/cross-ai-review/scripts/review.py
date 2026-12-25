@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -128,6 +129,7 @@ class ParsedBackendOutput:
     error_detail: str | None = None
     permission_denials: list[Any] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
+    tool_activity_observed: bool = False
 
 
 def _now_iso() -> str:
@@ -849,6 +851,121 @@ class BaseAdapter:
         raise NotImplementedError
 
 
+_CODEX_NON_TOOL_ITEM_TYPES: frozenset[str] = frozenset(
+    {"reasoning", "agent_message", "user_message", "error"}
+)
+_SHELL_BINARIES: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_SHELL_SHORT_FLAGS: frozenset[str] = frozenset("lcxevu")
+_CODEX_TRIVIAL_NON_READ_COMMANDS: frozenset[str] = frozenset({"pwd", "echo", "true"})
+_SHELL_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _unwrap_shell_command(command: str) -> str:
+    """Unwrap up to three outer shell `-c` / `-lc` wrapper layers into the inner script."""
+    cur = command.strip()
+    for _ in range(3):
+        if not cur:
+            return ""
+        try:
+            tokens = shlex.split(cur, posix=True)
+        except ValueError:
+            return cur
+        if not tokens:
+            return ""
+        idx = 0
+        while idx < len(tokens) and _SHELL_ENV_ASSIGN_RE.match(tokens[idx]):
+            idx += 1
+        if idx < len(tokens) and tokens[idx].rsplit("/", 1)[-1] == "env":
+            idx += 1
+            while (
+                idx < len(tokens)
+                and not tokens[idx].startswith("-")
+                and _SHELL_ENV_ASSIGN_RE.match(tokens[idx])
+            ):
+                idx += 1
+        if idx >= len(tokens):
+            return ""
+        shell_name = tokens[idx].rsplit("/", 1)[-1]
+        if shell_name not in _SHELL_BINARIES:
+            return cur
+        j = idx + 1
+        found_c = False
+        while j < len(tokens) and tokens[j].startswith("-") and len(tokens[j]) > 1:
+            if tokens[j] == "--":
+                j += 1
+                break
+            flags = tokens[j][1:]
+            if not set(flags).issubset(_SHELL_SHORT_FLAGS):
+                break
+            if "c" in flags:
+                found_c = True
+                j += 1
+                break
+            j += 1
+        if found_c and j < len(tokens) and tokens[j] == "--":
+            j += 1
+        if found_c and j == len(tokens) - 1:
+            cur = tokens[j].strip()
+            continue
+        return cur
+    return cur
+
+
+def _is_trivial_non_read_command(command: str) -> bool:
+    """Return True only when every shell segment runs a trivial non-read command (pwd/echo/true)."""
+    inner = _unwrap_shell_command(command)
+    if not inner:
+        return True
+    try:
+        lex = shlex.shlex(inner, posix=True, punctuation_chars=";&|\n")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return False
+    if not tokens:
+        return True
+    segments: list[list[str]] = []
+    cur_seg: list[str] = []
+    for tok in tokens:
+        if tok and all(ch in ";&|\n" for ch in tok):
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+        else:
+            cur_seg.append(tok)
+    if cur_seg:
+        segments.append(cur_seg)
+    if not segments:
+        return True
+    for seg in segments:
+        idx = 0
+        while idx < len(seg) and _SHELL_ENV_ASSIGN_RE.match(seg[idx]):
+            idx += 1
+        if idx >= len(seg):
+            continue
+        cmd_name = seg[idx].rsplit("/", 1)[-1]
+        if cmd_name not in _CODEX_TRIVIAL_NON_READ_COMMANDS:
+            return False
+    return True
+
+
+def _is_codex_verified_command_read(item: Mapping[str, Any]) -> bool:
+    """Validate that a completed Codex command_execution succeeded with non-empty, non-trivial output."""
+    if item.get("status") != "completed":
+        return False
+    exit_code = item.get("exit_code")
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code != 0:
+        return False
+    output = item.get("aggregated_output")
+    if not isinstance(output, str) or not output.strip():
+        return False
+    command = item.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return False
+    return not _is_trivial_non_read_command(command)
+
+
 class CodexAdapter(BaseAdapter):
     name = "codex"
     uses_stdin_file = True
@@ -902,12 +1019,14 @@ class CodexAdapter(BaseAdapter):
 
         thread_id: str | None = None
         has_turn_completed = False
+        has_turn_failed = False
         observed_tool_read = False
+        tool_activity_observed = False
         actual_model: str | None = None
         last_agent_msg = ""
         error_msgs: list[str] = []
 
-        for line in raw_text.splitlines():
+        for line in raw_text.split("\n"):
             stripped = line.strip()
             if not stripped:
                 continue
@@ -927,7 +1046,12 @@ class CodexAdapter(BaseAdapter):
             if etype == "turn.completed":
                 has_turn_completed = True
             if etype in ("turn.failed", "error"):
-                msg = event.get("message") or (event.get("error") or {}).get("message") if isinstance(event.get("error"), dict) else event.get("error")
+                if etype == "turn.failed":
+                    has_turn_failed = True
+                err_obj = event.get("error")
+                msg = event.get("message") or (
+                    err_obj.get("message") if isinstance(err_obj, dict) else err_obj
+                )
                 if msg:
                     error_msgs.append(str(msg))
             if not actual_model and isinstance(event.get("model"), str):
@@ -938,8 +1062,11 @@ class CodexAdapter(BaseAdapter):
                 itype = str(item.get("type") or "")
                 if itype == "agent_message" and isinstance(item.get("text"), str):
                     last_agent_msg = item["text"]
-                elif itype and itype not in ("reasoning", "agent_message", "user_message", "error"):
-                    observed_tool_read = True
+                elif itype and itype not in _CODEX_NON_TOOL_ITEM_TYPES:
+                    tool_activity_observed = True
+                    if etype == "item.completed" and itype == "command_execution":
+                        if _is_codex_verified_command_read(item):
+                            observed_tool_read = True
 
         out_text = ""
         if out_msg_path.is_file():
@@ -947,13 +1074,15 @@ class CodexAdapter(BaseAdapter):
         if not out_text:
             out_text = last_agent_msg.strip()
 
-        execution_ok = (rc == 0) and has_turn_completed and bool(out_text)
+        execution_ok = (rc == 0) and has_turn_completed and (not has_turn_failed) and bool(out_text)
         err_detail = None
         if not execution_ok:
             if error_msgs:
                 err_detail = "; ".join(error_msgs)
             elif rc != 0:
                 err_detail = stderr_text.strip() or f"codex exited with code {rc}"
+            elif has_turn_failed:
+                err_detail = stderr_text.strip() or "codex emitted turn.failed event"
             elif not has_turn_completed:
                 err_detail = "codex JSONL stream missing turn.completed event"
             else:
@@ -966,7 +1095,103 @@ class CodexAdapter(BaseAdapter):
             repo_verification="observed_tool_read" if observed_tool_read else "unverified",
             actual_model=actual_model,
             error_detail=err_detail,
+            tool_activity_observed=(tool_activity_observed or observed_tool_read),
         )
+
+
+_CLAUDE_TOOL_TELEMETRY_KEYS: tuple[str, ...] = ("tool_uses", "toolUses", "tools_used", "tool_calls")
+_AGY_TOOL_TELEMETRY_KEYS: tuple[str, ...] = ("tool_calls", "tool_uses", "tools_used")
+_CLAUDE_READ_TOOL_NAMES: frozenset[str] = frozenset({"read", "grep"})
+_AGY_READ_TOOL_NAMES: frozenset[str] = frozenset({"read_file", "view_file", "grep_search"})
+_STRUCTURED_TOOL_SUCCESS_STATUSES: frozenset[str] = frozenset(
+    {"completed", "complete", "success", "succeeded", "ok"}
+)
+
+
+def _is_explicit_successful_read_tool_event(
+    event: Mapping[str, Any],
+    *,
+    read_tool_names: frozenset[str],
+) -> bool:
+    """Return True only when a structured tool event represents a completed read call."""
+    tool_name = ""
+    for key in ("name", "tool", "tool_name"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            tool_name = val.strip().lower()
+            break
+    if not tool_name or tool_name not in read_tool_names:
+        return False
+
+    if event.get("is_error") is True or event.get("denied") is True:
+        return False
+    for flag_key in ("ok", "success", "succeeded"):
+        if event.get(flag_key) is False:
+            return False
+    if event.get("error"):
+        return False
+    if "exit_code" in event and event.get("exit_code") is not None:
+        ec = event.get("exit_code")
+        if not isinstance(ec, int) or isinstance(ec, bool) or ec != 0:
+            return False
+
+    explicit_status_success = False
+    for status_key in ("status", "state", "outcome"):
+        if status_key in event and event.get(status_key) is not None:
+            sval = event.get(status_key)
+            if (
+                not isinstance(sval, str)
+                or sval.strip().lower() not in _STRUCTURED_TOOL_SUCCESS_STATUSES
+            ):
+                return False
+            explicit_status_success = True
+
+    return bool(
+        explicit_status_success
+        or (event.get("ok") is True)
+        or (event.get("success") is True)
+        or (event.get("succeeded") is True)
+        or (event.get("is_error") is False)
+    )
+
+
+def _classify_structured_tool_telemetry(
+    obj: Mapping[str, Any],
+    *,
+    candidate_keys: tuple[str, ...],
+    read_tool_names: frozenset[str],
+) -> tuple[bool, bool]:
+    """Classify structured JSON tool telemetry into (observed_tool_read, tool_activity_observed)."""
+    observed_tool_read = False
+    tool_activity_observed = False
+
+    for key in candidate_keys:
+        val = obj.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    tool_activity_observed = True
+                elif isinstance(item, Mapping):
+                    if item:
+                        tool_activity_observed = True
+                    if _is_explicit_successful_read_tool_event(
+                        item, read_tool_names=read_tool_names
+                    ):
+                        observed_tool_read = True
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                if isinstance(v, bool):
+                    if v:
+                        tool_activity_observed = True
+                elif isinstance(v, (int, float)):
+                    if v > 0:
+                        tool_activity_observed = True
+                elif v:
+                    tool_activity_observed = True
+        elif isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            tool_activity_observed = True
+
+    return observed_tool_read, (tool_activity_observed or observed_tool_read)
 
 
 class ClaudeAdapter(BaseAdapter):
@@ -1050,6 +1275,8 @@ class ClaudeAdapter(BaseAdapter):
         session_id = obj.get("session_id") if isinstance(obj.get("session_id"), str) and obj.get("session_id") else None
         result_text = str(obj.get("result") or "").strip()
         is_error = bool(obj.get("is_error"))
+        subtype = str(obj.get("subtype") or "")
+        subtype_is_error = subtype.strip().lower().startswith("error")
         raw_denials = obj.get("permission_denials")
         denials: list[Any] = raw_denials if isinstance(raw_denials, list) else []
 
@@ -1058,17 +1285,24 @@ class ClaudeAdapter(BaseAdapter):
         if isinstance(model_usage, dict) and model_usage:
             actual_model = next(iter(model_usage))
 
-        observed_read = False
-        for key in ("tool_uses", "toolUses", "tools_used"):
-            val = obj.get(key)
-            if isinstance(val, (list, dict)) and val:
-                observed_read = True
-                break
+        observed_read, tool_activity_observed = _classify_structured_tool_telemetry(
+            obj,
+            candidate_keys=_CLAUDE_TOOL_TELEMETRY_KEYS,
+            read_tool_names=_CLAUDE_READ_TOOL_NAMES,
+        )
 
-        execution_ok = (rc == 0) and (not is_error) and bool(result_text)
+        execution_ok = (rc == 0) and (not is_error) and (not subtype_is_error) and bool(result_text)
         err_detail = None
         if not execution_ok:
-            err_detail = result_text or stderr_text or f"claude failed (rc={rc}, is_error={is_error})"
+            if subtype_is_error:
+                detail_msg = result_text or stderr_text
+                err_detail = (
+                    f"claude failed with subtype={subtype}: {detail_msg}"
+                    if detail_msg
+                    else f"claude failed (rc={rc}, subtype={subtype})"
+                )
+            else:
+                err_detail = result_text or stderr_text or f"claude failed (rc={rc}, is_error={is_error})"
 
         return ParsedBackendOutput(
             text=result_text,
@@ -1078,6 +1312,7 @@ class ClaudeAdapter(BaseAdapter):
             actual_model=actual_model,
             error_detail=err_detail,
             permission_denials=denials,
+            tool_activity_observed=tool_activity_observed,
         )
 
 
@@ -1195,12 +1430,11 @@ class AgyAdapter(BaseAdapter):
         denied_actions: list[Any] = raw_denied if isinstance(raw_denied, list) else []
 
         actual_model = obj.get("model") if isinstance(obj.get("model"), str) else None
-        observed_read = False
-        for key in ("tool_calls", "tool_uses", "tools_used"):
-            val = obj.get(key)
-            if isinstance(val, (list, dict)) and val:
-                observed_read = True
-                break
+        observed_read, tool_activity_observed = _classify_structured_tool_telemetry(
+            obj,
+            candidate_keys=_AGY_TOOL_TELEMETRY_KEYS,
+            read_tool_names=_AGY_READ_TOOL_NAMES,
+        )
 
         execution_ok = (rc == 0) and (status_str == "SUCCESS") and bool(resp_text)
         err_detail = None
@@ -1225,6 +1459,7 @@ class AgyAdapter(BaseAdapter):
             actual_model=actual_model,
             error_detail=err_detail,
             permission_denials=denied_actions,
+            tool_activity_observed=tool_activity_observed,
         )
 
 
@@ -1245,15 +1480,19 @@ def evaluate_review_result(
     is_resume: bool,
     mode: str,
 ) -> dict[str, Any]:
-    """Compute orthogonal execution_ok, review_valid, repo_verification, resumable, and status."""
+    """Compute orthogonal execution_ok, review_valid, repo_verification, tool_activity_observed, resumable, and status."""
     warnings: list[str] = []
     text = parsed.text.strip()
+    tool_activity_observed = bool(
+        parsed.tool_activity_observed or parsed.repo_verification == "observed_tool_read"
+    )
 
     if not parsed.execution_ok:
         return {
             "execution_ok": False,
             "review_valid": "invalid",
             "repo_verification": parsed.repo_verification,
+            "tool_activity_observed": tool_activity_observed,
             "resumable": False,
             "status": "error",
             "validity_warnings": [parsed.error_detail or "Execution failed"],
@@ -1305,6 +1544,7 @@ def evaluate_review_result(
         "execution_ok": True,
         "review_valid": review_valid,
         "repo_verification": parsed.repo_verification,
+        "tool_activity_observed": tool_activity_observed,
         "resumable": resumable,
         "status": status,
         "validity_warnings": warnings,
@@ -1477,6 +1717,7 @@ def _failed_backend_output(error_detail: str) -> ParsedBackendOutput:
         repo_verification="unverified",
         actual_model=None,
         error_detail=error_detail,
+        tool_activity_observed=False,
     )
 
 
@@ -1502,6 +1743,7 @@ def _build_reviewer_outcome(
         execution_ok=verdict["execution_ok"],
         review_valid=verdict["review_valid"],
         repo_verification=verdict["repo_verification"],
+        tool_activity_observed=verdict["tool_activity_observed"],
         resumable=verdict["resumable"],
         validity_warnings=tuple(verdict["validity_warnings"]),
         requested_model=ctx.requested_model,
@@ -3784,6 +4026,7 @@ class ReviewerOutcome:
     execution_ok: bool
     review_valid: str
     repo_verification: str
+    tool_activity_observed: bool
     resumable: bool
     validity_warnings: tuple[str, ...]
     requested_model: str | None
@@ -3810,6 +4053,7 @@ class ReviewerOutcome:
             "execution_ok": self.execution_ok,
             "review_valid": self.review_valid,
             "repo_verification": self.repo_verification,
+            "tool_activity_observed": self.tool_activity_observed,
             "resumable": self.resumable,
             "validity_warnings": list(self.validity_warnings),
             "requested_model": self.requested_model,
@@ -4463,6 +4707,7 @@ def format_markdown_report(run: ArchivedRun) -> str:
             f"- `execution_ok`: `{rev.get('execution_ok', '?')}` | "
             f"`review_valid`: `{rev.get('review_valid', '?')}` | "
             f"`repo_verification`: `{rev.get('repo_verification', '?')}` | "
+            f"`tool_activity_observed`: `{rev.get('tool_activity_observed', '?')}` | "
             f"`resumable`: `{rev.get('resumable', '?')}`"
         )
         lines.append(

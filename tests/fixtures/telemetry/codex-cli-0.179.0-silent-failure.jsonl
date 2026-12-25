@@ -1,0 +1,4 @@
+{"type": "thread.started", "thread_id": "00000000-0000-4000-8000-000000000103"}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Partial commentary before upstream failure."}}
+{"type": "turn.failed", "error": {"message": "upstream stream interrupted"}}

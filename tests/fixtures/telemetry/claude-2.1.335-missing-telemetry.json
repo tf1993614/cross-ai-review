@@ -1,0 +1,25 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 4210,
+  "duration_api_ms": 3900,
+  "num_turns": 2,
+  "result": "## Verdict\nAPPROVE_WITH_COMMENTS - Architecture looks clean.\n\n## Blocking Issues\nNone.\n\n## Risks & Hidden Assumptions\n- Telemetry did not expose read-tool events.\n\n## Simpler Alternatives\n- Keep single helper.\n\n## Actionable Revisions\n1. [P2] Verify target file locally.\n",
+  "session_id": "00000000-0000-4000-8000-000000000201",
+  "total_cost_usd": 0.0123,
+  "usage": {
+    "input_tokens": 1200,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 600,
+    "output_tokens": 350
+  },
+  "modelUsage": {
+    "claude-sonnet-4-5-20250929": {
+      "inputTokens": 1200,
+      "outputTokens": 350
+    }
+  },
+  "permission_denials": [],
+  "uuid": "00000000-0000-4000-8000-000000000291"
+}
